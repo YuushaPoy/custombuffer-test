@@ -5,6 +5,7 @@
   "version": "1.1.2",
   "entry": "CustomBuffers.so",
   "minecraft_versions": [
+    "1.26.70*",
     "1.26.*",
     "1.26.5*"
   ],
