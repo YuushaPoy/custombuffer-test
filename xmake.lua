@@ -1,5 +1,5 @@
 set_project("CustomBuffers")
-set_version("1.1.1")
+set_version("1.1.2")
 set_languages("c++20")
 set_allowedplats("android")
 set_allowedarchs("arm64-v8a")
@@ -48,7 +48,7 @@ target("CustomBuffers")
         add_cxflags("-fPIC", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections")
         add_cxxflags("-fvisibility-inlines-hidden", "-fexceptions")
         add_shflags("-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-Wl,-z,relro", "-Wl,-z,now", "-Wl,--build-id=sha1", "-Wl,--no-undefined", {force = true})
-        add_links("dl", "m")
+        add_links("dl", "m", "log")
     end
     after_build(function (target)
         if not target:is_plat("android") then return end

@@ -9,6 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdarg>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -148,6 +152,18 @@ std::atomic<void*> gOrig[kSlotCount];
 std::atomic<void*> gSwapOrig{nullptr};
 std::atomic<void*> gEglOrig{nullptr};
 std::atomic_bool gActive{false};
+std::atomic<unsigned> gFrame{0};
+std::atomic<unsigned> gSwaps{0};
+void logf(const char* fmt, ...) {
+#if defined(__ANDROID__)
+    va_list ap;
+    va_start(ap, fmt);
+    __android_log_vprint(ANDROID_LOG_INFO, "CustomBuffers", fmt, ap);
+    va_end(ap);
+#else
+    (void)fmt;
+#endif
+}
 void* (*gGetCurrentContext)() = nullptr;
 void* (*gGetCurrentSurface)(int) = nullptr;
 
@@ -225,6 +241,8 @@ struct State {
     unsigned frame = 0;
     unsigned epoch = 0;
     unsigned long long draws = 0;
+    unsigned long long drawsAtSync = 0;
+    unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -385,6 +403,12 @@ GLuint fallbackTexture(State& st, Kind kind) {
 
 void skip(State& st, Kind kind) {
     st.own[kind].valid = false;
+    ++st.capSkip;
+    if (st.skipLogs < 12) {
+        ++st.skipLogs;
+        const Probe& pr = st.probe[kind];
+        logf("capture skipped kind=%d frame=%u probe(ok=%d %dx%d ms=%d fmt=0x%x)", static_cast<int>(kind), st.frame, pr.ok ? 1 : 0, pr.width, pr.height, pr.samples, pr.format);
+    }
 }
 
 void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, int vy, int vw, int vh, int w, int h, GLenum format,
@@ -444,6 +468,7 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
         return;
     }
     own.valid = true;
+    ++st.capOk;
 }
 
 bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
@@ -617,7 +642,9 @@ Bind bindBuffers(State& st, GLint program) {
             st.copyFrame[k] = st.frame;
             capture(st, static_cast<Kind>(k));
         }
-        const GLuint source = (!own.failed && own.valid && own.tex) ? own.tex : fallbackTexture(st, static_cast<Kind>(k));
+        const bool haveOwn = !own.failed && own.valid && own.tex;
+        if (!haveOwn) ++st.fbUsed;
+        const GLuint source = haveOwn ? own.tex : fallbackTexture(st, static_cast<Kind>(k));
         if (!source) continue;
 
         if (!havePrevActive) {
@@ -1023,10 +1050,26 @@ void verifyTracking(State& st) {
     }
 }
 
+void endFrame(State& st);
+void syncFrame(State& st) {
+    if (st.draws - st.drawsAtSync > 40000) gFrame.fetch_add(1, std::memory_order_relaxed);
+    const unsigned g = gFrame.load(std::memory_order_relaxed);
+    if (st.frame == g) return;
+    st.drawsAtSync = st.draws;
+    endFrame(st);
+    st.frame = g;
+    if (g % 600 == 0) {
+        logf("frame %u swaps=%u capOk=%u capSkip=%u fallbackUsed=%u scrProbe(ok=%d %dx%d ms=%d fmt=0x%x) ctx=%p",
+             g, gSwaps.load(), st.capOk, st.capSkip, st.fbUsed, st.probe[kScreen].ok ? 1 : 0, st.probe[kScreen].width,
+             st.probe[kScreen].height, st.probe[kScreen].samples, st.probe[kScreen].format, st.ctx);
+    }
+}
+
 Bind onDraw() {
     if (!gActive.load(std::memory_order_relaxed)) return {};
     State& st = state();
     if (!hasContext(st)) return {};
+    syncFrame(st);
     if ((++st.draws & kVerifyMask) == 0) verifyTracking(st);
     GLint program = st.tr.bad ? -1 : st.tr.program;
     if (program < 0) {
@@ -1163,15 +1206,33 @@ void endFrame(State& st) {
         st.sh.write ^= 1;
         st.sh.readValid = true;
     }
-    ++st.frame;
+}
+
+void onSwap() {
+    if (!gActive.load(std::memory_order_relaxed)) return;
+    gFrame.fetch_add(1, std::memory_order_relaxed);
+    gSwaps.fetch_add(1, std::memory_order_relaxed);
+    State& st = state();
+    if (hasContext(st)) syncFrame(st);
 }
 
 using SwapFn = unsigned (*)(void*, void*);
 unsigned eglSwapBuffersDetour(void* display, void* surface) {
-    State& st = state();
-    if (gActive.load(std::memory_order_relaxed) && hasContext(st)) endFrame(st);
+    onSwap();
     auto original = reinterpret_cast<SwapFn>(gSwapOrig.load(std::memory_order_acquire));
     return original ? original(display, surface) : 0;
+}
+using SwapDamageFn = unsigned (*)(void*, void*, void*, int);
+std::atomic<void*> gSwapDamageKhrOrig{nullptr}, gSwapDamageExtOrig{nullptr};
+unsigned eglSwapBuffersWithDamageKHRDetour(void* display, void* surface, void* rects, int n) {
+    onSwap();
+    auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageKhrOrig.load(std::memory_order_acquire));
+    return original ? original(display, surface, rects, n) : 0;
+}
+unsigned eglSwapBuffersWithDamageEXTDetour(void* display, void* surface, void* rects, int n) {
+    onSwap();
+    auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageExtOrig.load(std::memory_order_acquire));
+    return original ? original(display, surface, rects, n) : 0;
 }
 
 struct HookName {
@@ -1212,6 +1273,16 @@ void* eglGetProcAddressDetour(const char* name) {
         void* expected = nullptr;
         gOrig[i].compare_exchange_strong(expected, address);
         return kHooks[i].detour;
+    }
+    if (!std::strcmp(name, "eglSwapBuffersWithDamageKHR")) {
+        void* expected = nullptr;
+        gSwapDamageKhrOrig.compare_exchange_strong(expected, address);
+        return reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour);
+    }
+    if (!std::strcmp(name, "eglSwapBuffersWithDamageEXT")) {
+        void* expected = nullptr;
+        gSwapDamageExtOrig.compare_exchange_strong(expected, address);
+        return reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour);
     }
     if (!std::strcmp(name, "eglSwapBuffers")) {
         void* expected = nullptr;
@@ -1391,6 +1462,9 @@ bool installGlHooks() {
             if (i <= kDrawArraysInstanced) gotSlots += patched;
         }
         swapViaGot = patchImport(base, "eglSwapBuffers", reinterpret_cast<void*>(&eglSwapBuffersDetour), gSwapOrig) > 0;
+        const int damageKhr = patchImport(base, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), gSwapDamageKhrOrig);
+        const int damageExt = patchImport(base, "eglSwapBuffersWithDamageEXT", reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), gSwapDamageExtOrig);
+        logf("install: GOT swap=%d damageKHR=%d damageEXT=%d draw slots=%d", swapViaGot ? 1 : 0, damageKhr, damageExt, gotSlots);
         eglViaGot = patchImport(base, "eglGetProcAddress", reinterpret_cast<void*>(&eglGetProcAddressDetour), gEglOrig) > 0;
     }
 

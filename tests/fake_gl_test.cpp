@@ -3,6 +3,7 @@
 #include "../src/GlHooks.cpp"
 #include <cstdio>
 #include <map>
+#include <thread>
 #include <vector>
 #include <string>
 namespace pl::memory { int hook(FuncPtr, FuncPtr, FuncPtr*, HookPriority) { return -1; } bool unhook(FuncPtr, FuncPtr) { return false; } }
@@ -102,7 +103,7 @@ int main(){
   CHECK(fake::calls["BlitFramebuffer"]==1);
   std::printf("first capture draw: Check=%d FbAttach=%d Blit=%d\n",fake::calls["CheckFramebufferStatus"],fake::calls["GetFbAttach"],fake::calls["BlitFramebuffer"]);
   // steady state: next frames
-  auto frameEnd=[&]{ State& st=state(); endFrame(st); };
+  auto frameEnd=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
   frameEnd(); fake::calls.clear();
   for(int f=0;f<10;f++){ for(int i=0;i<200;i++) drawElementsDetour(4,6,0x1403,nullptr); frameEnd(); }
   std::printf("steady state, 10 frames x200 draws: Check=%d FbAttach=%d TexLevel=%d Blit=%d GetInteger=%d\n",fake::calls["CheckFramebufferStatus"],fake::calls["GetFbAttach"],fake::calls["GetTexLevelParameteriv"],fake::calls["BlitFramebuffer"],fake::calls["GetIntegerv"]);
@@ -163,7 +164,7 @@ int main(){
     CHECK(fake::calls["Clear"]==1 && fake::shadowDraws==6);
     CHECK(!state().sh.readValid);                                  // first frame: receivers still get the white fallback
     const int w0=state().sh.write; unsigned tex0=state().sh.tex[w0];
-    { State& st=state(); endFrame(st); }
+    { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
     CHECK(state().sh.readValid && state().sh.write==(w0^1) && state().frame==fr0+1);
     drawElementsDetour(4,6,0x1403,nullptr);   // next frame: receivers read last frame's map, casters write the other one
     CHECK(fake::calls["Clear"]==2);
@@ -172,14 +173,14 @@ int main(){
     // program without ShadowPass is never cast
     useProgramDetour(6); fake::shadowDraws=0; drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::shadowDraws==0);
     // resolution comes from the material's ShadowRes.x and is applied once per frame
-    { useProgramDetour(7); fake::settingsX=1024.0f; { State& st=state(); endFrame(st); } fake::shadowDraws=0;
+    { useProgramDetour(7); fake::settingsX=1024.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } fake::shadowDraws=0;
       drawElementsDetour(4,6,0x1403,nullptr);
       CHECK(state().sh.size==1024 && fake::shadowDrawVp==1024 && fake::shadowDraws==3);   // maps recreated at the new size
       CHECK(!state().sh.readValid);                                                       // old-size map is never read
-      fake::settingsX=99999.0f; { State& st=state(); endFrame(st); }
+      fake::settingsX=99999.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
       drawElementsDetour(4,6,0x1403,nullptr);
       CHECK(state().sh.size==kShadowSizeMax && fake::shadowDrawVp==kShadowSizeMax);       // clamped
-      fake::settingsX=0.0f; { State& st=state(); endFrame(st); }
+      fake::settingsX=0.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
       drawElementsDetour(4,6,0x1403,nullptr);
       CHECK(state().sh.size==kShadowSize);                                                // unset -> default
       fake::calls.clear(); drawElementsDetour(4,6,0x1403,nullptr);
@@ -208,7 +209,7 @@ int main(){
     CHECK(fake::shadowDraws==6 && fake::castFbos[0]==(int)st.sh.fbo[st.sh.write] && fake::castFbos[3]==(int)st.sh.allFbo[st.sh.write]);
     CHECK(fake::blendOn==1);
     // next frame: opaque caster first -> only the opaque map until a transparent one shows up
-    { endFrame(st); }
+    { { gFrame.fetch_add(1); syncFrame(st); } }
     CHECK(st.sh.readValid && st.sh.allReadValid);
     fake::shadowDraws=0; fake::castFbos.clear(); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::shadowDraws==3 && fake::castFbos[0]==(int)st.sh.fbo[st.sh.write]);
@@ -217,7 +218,7 @@ int main(){
     useProgramDetour(9); fake::calls.clear(); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::bound[4]==66 && fake::bound[5]==55 && fake::bound[6]==44 && fake::active==0);
     // a frame without transparent casters: the all-casters maps must not be handed out (stale data)
-    { endFrame(st); }
+    { { gFrame.fetch_add(1); syncFrame(st); } }
     CHECK(st.sh.readValid && !st.sh.allReadValid);
     { fake::calls.clear(); fake::bound[5]=55; useProgramDetour(9);
       int seen=-1; (void)seen;
@@ -233,14 +234,14 @@ int main(){
     useProgramDetour(7);
     fake::settingsY=0.0f; drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(state().sh.format==0x81A5 && fake::lastDepthFormat==0x81A5);            // unset -> default DEPTH_COMPONENT16
-    fake::lastDepthFormat=0; { State& st=state(); endFrame(st); } drawElementsDetour(4,6,0x1403,nullptr);
+    fake::lastDepthFormat=0; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::lastDepthFormat==0);                                              // unchanged: no recreation
-    fake::settingsY=24.0f; { State& st=state(); endFrame(st); } drawElementsDetour(4,6,0x1403,nullptr);
+    fake::settingsY=24.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(state().sh.format==0x81A6 && fake::lastDepthFormat==0x81A6 && state().sh.size==1024);   // 24 bit, size kept
-    fake::settingsY=32.0f; { State& st=state(); endFrame(st); } drawElementsDetour(4,6,0x1403,nullptr);
+    fake::settingsY=32.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(state().sh.format==0x8CAC);                                             // 32 bit float
     // transparent caster after a format change: all-casters map uses the same format as the opaque one
-    fake::lastDepthFormat=0; useProgramDetour(8); { State& st=state(); endFrame(st); } drawElementsDetour(4,6,0x1403,nullptr);
+    fake::lastDepthFormat=0; useProgramDetour(8); { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::lastDepthFormat==0x8CAC);
     fake::settingsY=0.0f; fake::settingsX=0.0f;
     std::printf("depth format checks done\n"); }
@@ -251,7 +252,7 @@ int main(){
     fake::scissorOn=0; fake::depthTest=1; fake::depthMask=1; fake::depthFunc=0x0203; fake::polyOff=0; fake::vp[2]=2400;
     auto perDraw=[&](int prog,const char* label){
       useProgramDetour(prog); drawElementsDetour(4,6,0x1403,nullptr);      // warm up (creates the maps)
-      State& st=state(); endFrame(st); drawElementsDetour(4,6,0x1403,nullptr);
+      State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } drawElementsDetour(4,6,0x1403,nullptr);
       fake::calls.clear(); for(int i=0;i<100;i++) drawElementsDetour(4,6,0x1403,nullptr);
       int tot=0,gets=0; for(auto&kv:fake::calls){ tot+=kv.second; if(kv.first.rfind("Get",0)==0||kv.first=="IsEnabled") gets+=kv.second; }
       std::printf("%-18s %5.1f GL calls per draw (%4.1f of them state queries)\n",label,tot/100.0,gets/100.0); };
@@ -275,18 +276,21 @@ int main(){
     setT(0,0,0,false);       CHECK(drawn()==3);
     fake::modelM[0]=0.0625f; setT(0,0,200,true); fake::modelM[0]=0.0625f; CHECK(drawn()==3);   // scaled matrix: not understood, never culled
     fake::modelM[0]=1.0f; fake::modelM[12]=0; fake::modelM[13]=0; fake::modelM[14]=200; fake::modelM[3]=5.0f; CHECK(drawn()==3);   // both layouts nonzero: never culled
-    { State& st=state(); endFrame(st); }
+    { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
     fake::cullZ=0.0f; setT(0,0,200,true); CHECK(drawn()==3);   // z = 0 turns culling off (new frame re-reads the uniform)
     // an instanced draw is never culled
-    fake::cullZ=1.0f; { State& st=state(); endFrame(st); } setT(0,0,200,true);
+    fake::cullZ=1.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } setT(0,0,200,true);
     fake::shadowDraws=0; fake::calls.clear(); drawElementsInstancedDetour(4,6,0x1403,nullptr,4); CHECK(fake::calls["GetUniformfv"]<=1);
     // per frame: ShadowCull + GameTimeOfDay are read once, only the model matrix once per draw
-    { State& st=state(); endFrame(st); } fake::calls.clear(); setT(0,0,200,true);
+    { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } fake::calls.clear(); setT(0,0,200,true);
     for(int i=0;i<50;i++) drawn();
     std::printf("culled chunk draws: %d GetUniformfv over 50 draws (expect 52)\n",fake::calls["GetUniformfv"]);
     CHECK(fake::calls["GetUniformfv"]==52);
     std::printf("culling checks done\n"); }
 
+  // frame counter is global: a swap on another thread must advance this thread's frame
+  { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();
+    fake::curProgram=0; drawElementsDetour(4,6,0x1403,nullptr); CHECK(state().frame==before+2 && state().frame==gFrame.load()); }
   std::printf("%s (%d failures)\n",fails?"FAILED":"all checks passed",fails);
   return fails?1:0;
 }

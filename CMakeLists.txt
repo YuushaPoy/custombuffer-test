@@ -1,6 +1,6 @@
 set(CMAKE_SKIP_BUILD_RPATH TRUE)
 cmake_minimum_required(VERSION 3.22)
-project(CustomBuffers VERSION 1.1.1 LANGUAGES CXX)
+project(CustomBuffers VERSION 1.1.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,7 +27,7 @@ target_link_options(CustomBuffers PRIVATE
   -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,relro -Wl,-z,now -Wl,--build-id=sha1 -Wl,--no-undefined)
 
 find_library(dl-lib dl REQUIRED)
-target_link_libraries(CustomBuffers PRIVATE preloader ${dl-lib})
+target_link_libraries(CustomBuffers PRIVATE preloader ${dl-lib} log)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 add_custom_command(TARGET CustomBuffers POST_BUILD
