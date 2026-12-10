@@ -1,8 +1,8 @@
 {
   "type": "preload-native",
-  "name": "CustomBuffers",
-  "author": "chromehaert",
-  "version": "1.1.4",
+  "name": "CustomBuffers-EditedBy-YuushaPoy",
+  "author": "chromehaert (edited by YuushaPoy)",
+  "version": "1.0",
   "entry": "CustomBuffers.so",
   "minecraft_versions": [
     "1.26.70*",
