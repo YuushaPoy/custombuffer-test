@@ -246,6 +246,9 @@ struct State {
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    unsigned long long drawsAtCopy[kKinds] = {0, 0}, kindDraws[kKinds] = {0, 0};
+    unsigned copiesThisFrame[kKinds] = {0, 0};
+    unsigned recaptures = 0;
     unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
     Own own[kKinds];
@@ -260,6 +263,7 @@ State& state() {
 }
 
 constexpr int kScratchUnit = 15;
+constexpr unsigned kMaxCopiesPerFrame = 3;
 
 bool queryAttachment(const Attach& a, int& w, int& h, GLenum& format, int& samples) {
     GLint iw = 0, ih = 0, fmt = 0, ms = 0;
@@ -638,9 +642,21 @@ Bind bindBuffers(State& st, GLint program) {
         Own& own = st.own[k];
         if (unit < 0) continue;
 
-        if (!own.failed && st.copyFrame[k] != st.frame) {
-            st.copyFrame[k] = st.frame;
-            capture(st, static_cast<Kind>(k));
+        if (!own.failed) {
+            const bool fresh = st.copyFrame[k] != st.frame;
+            if (fresh) st.copiesThisFrame[k] = 0;
+            const unsigned long long other = st.draws - st.drawsAtCopy[k] - 1 - st.kindDraws[k];
+            const bool changed = !fresh && st.copiesThisFrame[k] < kMaxCopiesPerFrame && other > 0;
+            if (fresh || changed) {
+                if (changed) ++st.recaptures;
+                st.copyFrame[k] = st.frame;
+                st.drawsAtCopy[k] = st.draws;
+                st.kindDraws[k] = 0;
+                ++st.copiesThisFrame[k];
+                capture(st, static_cast<Kind>(k));
+            } else {
+                ++st.kindDraws[k];
+            }
         }
         const bool haveOwn = !own.failed && own.valid && own.tex;
         if (!haveOwn) ++st.fbUsed;
@@ -1021,6 +1037,8 @@ void onContextChanged(State& st, void* ctx) {
         st.fallback[k] = 0;
         st.probe[k] = Probe{};
         st.copyFrame[k] = 0xFFFFFFFFu;
+        st.drawsAtCopy[k] = st.kindDraws[k] = 0;
+        st.copiesThisFrame[k] = 0;
         st.failedFrames[k] = st.retries[k] = 0;
     }
 }
@@ -1059,8 +1077,8 @@ void syncFrame(State& st) {
     endFrame(st);
     st.frame = g;
     if (g % 600 == 0) {
-        logf("frame %u swaps=%u capOk=%u capSkip=%u fallbackUsed=%u scrProbe(ok=%d %dx%d ms=%d fmt=0x%x) ctx=%p",
-             g, gSwaps.load(), st.capOk, st.capSkip, st.fbUsed, st.probe[kScreen].ok ? 1 : 0, st.probe[kScreen].width,
+        logf("frame %u swaps=%u capOk=%u recap=%u capSkip=%u fallbackUsed=%u scrProbe(ok=%d %dx%d ms=%d fmt=0x%x) ctx=%p",
+             g, gSwaps.load(), st.capOk, st.recaptures, st.capSkip, st.fbUsed, st.probe[kScreen].ok ? 1 : 0, st.probe[kScreen].width,
              st.probe[kScreen].height, st.probe[kScreen].samples, st.probe[kScreen].format, st.ctx);
     }
 }
