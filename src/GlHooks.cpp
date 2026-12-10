@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -249,6 +250,7 @@ struct State {
     unsigned long long drawsAtCopy[kKinds] = {0, 0}, kindDraws[kKinds] = {0, 0};
     unsigned copiesThisFrame[kKinds] = {0, 0};
     unsigned recaptures = 0;
+    std::chrono::steady_clock::time_point lastCopyAt[kKinds] = {};
     unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
     Own own[kKinds];
@@ -264,6 +266,7 @@ State& state() {
 
 constexpr int kScratchUnit = 15;
 constexpr unsigned kMaxCopiesPerFrame = 3;
+constexpr int kMinCopyGapMs = 5;
 
 bool queryAttachment(const Attach& a, int& w, int& h, GLenum& format, int& samples) {
     GLint iw = 0, ih = 0, fmt = 0, ms = 0;
@@ -646,9 +649,12 @@ Bind bindBuffers(State& st, GLint program) {
             const bool fresh = st.copyFrame[k] != st.frame;
             if (fresh) st.copiesThisFrame[k] = 0;
             const unsigned long long other = st.draws - st.drawsAtCopy[k] - 1 - st.kindDraws[k];
-            const bool changed = !fresh && st.copiesThisFrame[k] < kMaxCopiesPerFrame && other > 0;
+            const auto now = std::chrono::steady_clock::now();
+            const bool gapOk = now - st.lastCopyAt[k] >= std::chrono::milliseconds(kMinCopyGapMs);
+            const bool changed = !fresh && other > 0 && (st.copiesThisFrame[k] < kMaxCopiesPerFrame || gapOk);
             if (fresh || changed) {
                 if (changed) ++st.recaptures;
+                st.lastCopyAt[k] = now;
                 st.copyFrame[k] = st.frame;
                 st.drawsAtCopy[k] = st.draws;
                 st.kindDraws[k] = 0;
