@@ -251,6 +251,7 @@ struct State {
     unsigned long long drawsAtCopy[kKinds] = {0, 0}, kindDraws[kKinds] = {0, 0};
     unsigned copiesThisFrame[kKinds] = {0, 0};
     unsigned recaptures = 0;
+    GLint capProgram[kKinds] = {0, 0};
     std::chrono::steady_clock::time_point lastCopyAt[kKinds] = {};
     unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
@@ -266,7 +267,7 @@ State& state() {
 }
 
 constexpr int kScratchUnit = 15;
-constexpr unsigned kMaxCopiesPerFrame = 3;
+constexpr unsigned kMaxCopiesPerFrame = 6;
 constexpr int kMinCopyGapMs = 5;
 
 bool queryAttachment(const Attach& a, int& w, int& h, GLenum& format, int& samples) {
@@ -653,10 +654,12 @@ Bind bindBuffers(State& st, GLint program) {
             const unsigned long long other = st.draws - st.drawsAtCopy[k] - 1 - st.kindDraws[k];
             const auto now = std::chrono::steady_clock::now();
             const bool gapOk = now - st.lastCopyAt[k] >= std::chrono::milliseconds(kMinCopyGapMs);
-            const bool changed = !fresh && other > 0 && (st.copiesThisFrame[k] < kMaxCopiesPerFrame || gapOk);
+            const bool newPass = !fresh && st.capProgram[k] != program && st.copiesThisFrame[k] < kMaxCopiesPerFrame;   // another pass starts using the buffer
+            const bool changed = newPass || (!fresh && other > 0 && (st.copiesThisFrame[k] < kMaxCopiesPerFrame || gapOk));
             if (fresh || changed) {
                 if (changed) ++st.recaptures;
                 st.lastCopyAt[k] = now;
+                st.capProgram[k] = program;
                 st.copyFrame[k] = st.frame;
                 st.drawsAtCopy[k] = st.draws;
                 st.kindDraws[k] = 0;
