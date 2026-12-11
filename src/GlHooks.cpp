@@ -79,7 +79,7 @@ constexpr int kEglDraw = 0x3059;
 // Resolution comes from the material: the uniform "ShadowRes" (vec4: x = texels per side, y = depth bits, z/w unused) of the caster
 // program, read once per frame. The map is recreated whenever it changes. Without that uniform: the default.
 constexpr int kShadowSize = 1024;                 // default texels per side
-constexpr int kShadowSizeMin = 256, kShadowSizeMax = 4096;
+constexpr int kShadowSizeMin = 16, kShadowSizeMax = 4096;
 constexpr GLenum kShadowFormat = GL_DEPTH_COMPONENT16;   // default (ShadowRes.y unset / 0); ShadowRes.y = 24 or 32 picks DEPTH_COMPONENT24 / 32F
 constexpr float kShadowPolySlope = 2.0f, kShadowPolyUnits = 4.0f;  // slope-scaled depth bias while casting
 constexpr int kTrackedUnits = 32;

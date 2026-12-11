@@ -49,7 +49,7 @@ The mod redraws the world from the sun into a depth map and gives it back to mat
 | `ShadowPass` (`vec4`) | opaque casters | `x = 1` while the mod redraws that program into the map |
 | `ShadowTransparentPass` (`vec4`) | transparent casters (glass, water) | same, into the coloured all-casters map |
 | `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor` | receivers | opaque depth, all-casters depth, colour of the nearest caster |
-| `ShadowRes` (`vec4`) | casters | `x` = texels per side per cascade (256-4096, default 1024 if unset), `y` = depth bits (16 default, 24, 32 = float) |
+| `ShadowRes` (`vec4`) | casters | `x` = texels per side per cascade (16-4096, default 1024 if unset), `y` = depth bits (16 default, 24, 32 = float) |
 | `ShadowCull` (`vec4`) | terrain casters | `x` = map radius in blocks (default 64), `y` = depth range (default 400), `z = 1` skips chunk draws outside the map |
 
 - Every caster draw is issued into the shadow atlas; chunks outside the map volume are culled automatically.
