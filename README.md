@@ -7,6 +7,7 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_ScreenBuffer`: copy of the colour buffer drawn so far (half resolution when the game is not multisampled)
 - `s_SceneDepthBuffer`: copy of the depth buffer drawn so far (raw depth in `.r`, 0 to 1)
 - `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor`: shadow maps, including coloured shadows from glass and water
+- `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
 - Every buffer is only copied or drawn when a shader actually uses it
 
 ## Requirements

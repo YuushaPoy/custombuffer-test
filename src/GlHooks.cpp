@@ -197,6 +197,7 @@ struct Units {
     GLint transPassLoc = -1;    // location of "ShadowTransparentPass", -1 if the program is not a transparent caster
     GLint allSampler = -1;      // texture unit of s_ShadowAll, -1 if the program has none
     GLint colorSampler = -1;    // texture unit of s_ShadowColor, -1 if the program has none
+    GLint prevSampler = -1;     // texture unit of s_PrevScreenBuffer (last frame's ScreenBuffer), -1 if the program has none
     // chunk culling (see cullsOutsideMap): locations of u_model / ShadowCull / GameTimeOfDay, -1 if the program has none
     GLint modelLoc = -1, cullLoc = -1, timeLoc = -1;
     struct Cull {               // refreshed once per frame per program
@@ -562,8 +563,8 @@ struct Bind {
     GLint current = 0;
     int shadowUnit = -1;
     GLint prevShadow = 0;
-    int allUnit = -1, colorUnit = -1;
-    GLint prevAll = 0, prevColor = 0;
+    int allUnit = -1, colorUnit = -1, prevScreenUnit = -1;
+    GLint prevAll = 0, prevColor = 0, prevPrevScreen = 0;
     GLint program = 0;
 };
 
@@ -620,6 +621,7 @@ const Units* unitsFor(State& st, GLuint program) {
         };
         u.allSampler = samplerUnit("s_ShadowAll");
         u.colorSampler = samplerUnit("s_ShadowColor");
+        u.prevSampler = samplerUnit("s_PrevScreenBuffer");
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -637,7 +639,7 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0) return bind;
 
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -706,11 +708,15 @@ Bind bindBuffers(State& st, GLint program) {
     const bool allOk = st.sh.readValid && st.sh.allReadValid;
     bindExtra(units->allSampler, allOk ? st.sh.allTex[rd] : (st.sh.readValid ? st.sh.tex[rd] : 0), bind.allUnit, bind.prevAll);
     bindExtra(units->colorSampler, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
+    // the ScreenBuffer texture still holds last frame's copy until this frame's first capture overwrites it
+    const Own& scr = st.own[kScreen];
+    const bool prevOk = !scr.failed && scr.valid && scr.tex;
+    bindExtra(units->prevSampler, prevOk ? scr.tex : 0, bind.prevScreenUnit, bind.prevPrevScreen);
     return bind;
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -720,6 +726,7 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
+    restoreUnit(bind.prevScreenUnit, bind.prevPrevScreen);
     restoreUnit(bind.colorUnit, bind.prevColor);
     restoreUnit(bind.allUnit, bind.prevAll);
     restoreUnit(bind.shadowUnit, bind.prevShadow);
