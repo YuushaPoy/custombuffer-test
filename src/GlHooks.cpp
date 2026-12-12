@@ -501,7 +501,16 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
         w = h = 16384;
     } else {
         Attach attach;
-        if (!currentAttachment(kind == kDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, attach)) return false;
+        bool attached = false;
+        if (kind == kDepth) {
+            // RenderDragon may attach a packed depth/stencil renderbuffer through
+            // GL_DEPTH_STENCIL_ATTACHMENT rather than GL_DEPTH_ATTACHMENT.
+            attached = currentAttachment(GL_DEPTH_ATTACHMENT, attach);
+            if (!attached) attached = currentAttachment(GL_DEPTH_STENCIL_ATTACHMENT, attach);
+        } else {
+            attached = currentAttachment(GL_COLOR_ATTACHMENT0, attach);
+        }
+        if (!attached) return false;
         if (!queryAttachment(attach, w, h, format, samples)) return false;
         if (real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
     }
@@ -518,7 +527,10 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     pr.height = h;
     pr.samples = samples;
     pr.format = format;
-    if (kind == kDepth && samples != 0) return false;
+    // Depth can be resolved from a multisampled renderbuffer into our
+    // single-sample texture with BlitFramebuffer, provided the dimensions
+    // match. finishCapture keeps depth at the source viewport size and uses
+    // GL_NEAREST, satisfying the multisample resolve restrictions.
     (void)st;
     return kind == kDepth ? depthFormatOk(format) : screenFormatOk(format);
 }
