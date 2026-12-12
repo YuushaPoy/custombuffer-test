@@ -520,7 +520,7 @@ bool measureScene(State& st, Kind kind, GLuint fbo, void* surface, Probe& pr) {
     GLint readBuffer = 0;
     real.GetIntegerv(GL_READ_BUFFER, &readBuffer);
     if (real.GetError() != 0) return false;
-    if (kind == kScreen ? (fbo == 0 && readBuffer != static_cast<GLint>(GL_BACK)) : readBuffer == static_cast<GLint>(GL_NONE))
+    if (kind == kScreen && fbo == 0 && readBuffer != static_cast<GLint>(GL_BACK))
         return false;
 
     pr.width = w;
