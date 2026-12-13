@@ -634,7 +634,7 @@ const Units* unitsFor(State& st, GLuint program) {
         if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
         // Audit the actual linked uniforms only for programs that use the screen buffer.
         // This distinguishes a missing/renamed depth sampler from a failed texture bind.
-        if (u.unit[kScreen] >= 0 && st.depthAuditPrograms < 16) {
+        if ((u.unit[kScreen] >= 0 || u.unit[kDepth] >= 0) && st.depthAuditPrograms < 16) {
             GLint activeUniforms = 0;
             real.GetProgramiv(program, GL_ACTIVE_UNIFORMS, &activeUniforms);
             logf("DEPTH audit: frame=%u program=%u screenUnit=%d depthLoc=%d activeUniforms=%d",
