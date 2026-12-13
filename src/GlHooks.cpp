@@ -246,6 +246,7 @@ struct State {
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
+    unsigned depthCandidateLogs = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -627,7 +628,7 @@ const Units* unitsFor(State& st, GLuint program) {
         const GLint depthLoc = real.GetUniformLocation(program, kSamplerName[kDepth]);
         GLint depthValue = -1;
         if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
-        if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
+        if (u.unit[kScreen] >= 0 && st.depthCandidateLogs++ < 120) logf("DEPTH candidate: frame=%u program=%u screenUnit=%d depthLoc=%d depthUnit=%d", st.frame, program, u.unit[kScreen], depthLoc, depthValue);
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
         const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
