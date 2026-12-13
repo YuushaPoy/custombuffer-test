@@ -54,6 +54,7 @@ constexpr GLenum GL_DEPTH_COMPONENT16 = 0x81A5, GL_DEPTH_COMPONENT24 = 0x81A6, G
                  GL_DEPTH24_STENCIL8 = 0x88F0, GL_DEPTH32F_STENCIL8 = 0x8CAD;
 constexpr GLenum GL_TEXTURE_COMPARE_MODE = 0x884C, GL_NONE = 0;
 constexpr GLenum GL_SCISSOR_TEST = 0x0C11, GL_RASTERIZER_DISCARD = 0x8C89, GL_VIEWPORT = 0x0BA2, GL_CURRENT_PROGRAM = 0x8B8D;
+constexpr GLenum GL_ACTIVE_UNIFORMS = 0x8B86;
 constexpr GLenum GL_RGBA8 = 0x8058, GL_RGB8 = 0x8051, GL_SRGB8_ALPHA8 = 0x8C43, GL_RGBA16F = 0x881A, GL_R11F_G11F_B10F = 0x8C3A,
                  GL_RGB10_A2 = 0x8059, GL_RGB565 = 0x8D62, GL_RGBA4 = 0x8056, GL_RGB5_A1 = 0x8057;
 constexpr GLenum GL_BACK = 0x0405, GL_SAMPLES = 0x80A9;
@@ -105,6 +106,8 @@ struct Gl {
     GLenum (*CheckFramebufferStatus)(GLenum);
     GLint (*GetUniformLocation)(GLuint, const char*);
     void (*GetUniformiv)(GLuint, GLint, GLint*);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);
+    void (*GetActiveUniform)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
     void (*GetUniformfv)(GLuint, GLint, float*);
     void (*GetIntegerv)(GLenum, GLint*);
     GLboolean (*IsEnabled)(GLenum);
@@ -246,6 +249,7 @@ struct State {
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
+    unsigned depthAuditPrograms = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -628,6 +632,24 @@ const Units* unitsFor(State& st, GLuint program) {
         GLint depthValue = -1;
         if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
         if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
+        // Audit the actual linked uniforms only for programs that use the screen buffer.
+        // This distinguishes a missing/renamed depth sampler from a failed texture bind.
+        if (u.unit[kScreen] >= 0 && st.depthAuditPrograms < 16) {
+            GLint activeUniforms = 0;
+            real.GetProgramiv(program, GL_ACTIVE_UNIFORMS, &activeUniforms);
+            logf("DEPTH audit: frame=%u program=%u screenUnit=%d depthLoc=%d activeUniforms=%d",
+                 st.frame, program, u.unit[kScreen], depthLoc, activeUniforms);
+            for (GLint i = 0; i < activeUniforms; ++i) {
+                char name[256] = {};
+                GLsizei nameLength = 0;
+                GLint arraySize = 0;
+                GLenum uniformType = 0;
+                real.GetActiveUniform(program, static_cast<GLuint>(i), sizeof(name), &nameLength, &arraySize, &uniformType, name);
+                if (std::strstr(name, "Depth") || std::strstr(name, "depth") || std::strstr(name, "Screen") || std::strstr(name, "screen"))
+                    logf("DEPTH uniform: program=%u index=%d name=%s size=%d type=0x%x", program, i, name, arraySize, uniformType);
+            }
+            ++st.depthAuditPrograms;
+        }
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
         const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
@@ -1499,7 +1521,7 @@ bool installGlHooks() {
 #define LOAD(n) load(real.n, "gl" #n)
     LOAD(BindFramebuffer); LOAD(FramebufferTexture2D); LOAD(DrawElements); LOAD(DrawArrays); LOAD(DrawElementsInstanced); LOAD(DrawArraysInstanced);
     LOAD(GenTextures); LOAD(DeleteTextures); LOAD(BindTexture); LOAD(TexParameteri); LOAD(TexStorage2D); LOAD(ActiveTexture);
-    LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetUniformfv);
+    LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetProgramiv); LOAD(GetActiveUniform); LOAD(GetUniformfv);
     LOAD(GetIntegerv); LOAD(IsEnabled); LOAD(Enable); LOAD(Disable); LOAD(GetError);
     LOAD(GetTexLevelParameteriv); LOAD(GetRenderbufferParameteriv); LOAD(BindRenderbuffer); LOAD(GetFramebufferAttachmentParameteriv);
     LOAD(UseProgram); LOAD(LinkProgram); LOAD(DeleteProgram); LOAD(DeleteFramebuffers); LOAD(DeleteRenderbuffers);
