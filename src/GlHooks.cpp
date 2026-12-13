@@ -155,12 +155,40 @@ std::atomic<void*> gEglOrig{nullptr};
 std::atomic_bool gActive{false};
 std::atomic<unsigned> gFrame{0};
 std::atomic<unsigned> gSwaps{0};
+#if defined(__ANDROID__)
+FILE* openLogFile() {
+    char cmd[256] = {0};
+    if (FILE* f = std::fopen("/proc/self/cmdline", "r")) {
+        std::size_t n = std::fread(cmd, 1, sizeof(cmd) - 1, f);
+        cmd[n] = '\0';
+        std::fclose(f);
+    }
+    if (!cmd[0]) return nullptr;
+    char path[512];
+    std::snprintf(path, sizeof(path), "/sdcard/Android/data/%s/files/CustomBuffers.log", cmd);
+    return std::fopen(path, "w");
+}
+#endif
 void logf(const char* fmt, ...) {
 #if defined(__ANDROID__)
+    char buf[600];
     va_list ap;
     va_start(ap, fmt);
-    __android_log_vprint(ANDROID_LOG_INFO, "CustomBuffers", fmt, ap);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "CustomBuffers", "%s", buf);
+    static std::atomic<int> lines{0};
+    static std::atomic<int> state{0};
+    static FILE* file = nullptr;
+    int expected = 0;
+    if (state.compare_exchange_strong(expected, 1)) {
+        file = openLogFile();
+        state.store(2);
+    }
+    if (state.load() == 2 && file && lines.fetch_add(1) < 1500) {
+        std::fprintf(file, "%s\n", buf);
+        std::fflush(file);
+    }
 #else
     (void)fmt;
 #endif
@@ -247,6 +275,7 @@ struct State {
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
     unsigned depthCandidateLogs = 0;
+    unsigned depthFoundLogs = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -628,6 +657,7 @@ const Units* unitsFor(State& st, GLuint program) {
         const GLint depthLoc = real.GetUniformLocation(program, kSamplerName[kDepth]);
         GLint depthValue = -1;
         if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
+        if (u.unit[kDepth] >= 0 && st.depthFoundLogs++ < 40) logf("DEPTH found: frame=%u program=%u depthUnit=%d screenUnit=%d", st.frame, program, u.unit[kDepth], u.unit[kScreen]);
         if (u.unit[kScreen] >= 0 && st.depthCandidateLogs++ < 120) logf("DEPTH candidate: frame=%u program=%u screenUnit=%d depthLoc=%d depthUnit=%d", st.frame, program, u.unit[kScreen], depthLoc, depthValue);
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
