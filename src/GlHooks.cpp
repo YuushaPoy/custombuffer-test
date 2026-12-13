@@ -245,6 +245,7 @@ struct State {
     unsigned long long draws = 0;
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
+    unsigned depthDebugLogs = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -375,6 +376,7 @@ bool ensureTexture(Own& own, Kind kind, int w, int h, GLenum format) {
         real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, own.tex, 0);
     }
     const GLenum status = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (kind == kDepth) logf("DEPTH create: tex=%u fbo=%u size=%dx%d format=0x%x status=0x%x", own.tex, own.fbo, w, h, format, status);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         return false;
     }
@@ -430,12 +432,14 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
     vh = std::min(vh, h - vy);
 
     if (!known) {
+        if (kind == kDepth && st.depthDebugLogs++ < 80) logf("DEPTH capture rejected: frame=%u srcFbo=%u viewport=%d,%d %dx%d known=0", st.frame, sceneFbo, vx, vy, vw, vh);
         restore(saved);
         skip(st, kind);
         return;
     }
     const bool formatOk = kind == kDepth ? depthFormatOk(format) : screenFormatOk(format);
     if (!formatOk || vw < 16 || vh < 16) {
+        if (kind == kDepth && st.depthDebugLogs++ < 80) logf("DEPTH capture unsupported: frame=%u srcFbo=%u size=%dx%d fmt=0x%x formatOk=%d", st.frame, sceneFbo, vw, vh, format, formatOk ? 1 : 0);
         restore(saved);
         skip(st, kind);
         return;
@@ -448,6 +452,7 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
         filter = GL_LINEAR;
     }
     if (!ensureTexture(own, kind, dw, dh, format)) {
+        if (kind == kDepth && st.depthDebugLogs++ < 80) logf("DEPTH destination FBO failed: frame=%u tex=%u fbo=%u size=%dx%d fmt=0x%x", st.frame, own.tex, own.fbo, dw, dh, format);
         restore(saved);
         own.failed = true;
         return;
@@ -472,6 +477,7 @@ void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, 
 
     const GLenum error = real.GetError();
     while (real.GetError() != 0) {}
+    if (kind == kDepth && st.depthDebugLogs++ < 80) logf("DEPTH blit: frame=%u srcFbo=%u dstFbo=%u viewport=%d,%d %dx%d target=%dx%d samples=%d error=0x%x", st.frame, sceneFbo, own.fbo, vx, vy, vw, vh, dw, dh, samples, error);
     if (error != 0) {
         own.failed = true;
         return;
@@ -561,6 +567,7 @@ void capture(State& st, Kind kind) {
 
     const int vx = saved.viewport[0], vy = saved.viewport[1], vw = saved.viewport[2], vh = saved.viewport[3];
     if (!probeScene(st, kind, sceneFbo, surface)) {
+        if (kind == kDepth && st.depthDebugLogs++ < 80) { const Probe& p = st.probe[kind]; logf("DEPTH probe failed: frame=%u srcFbo=%u known=%d size=%dx%d samples=%d fmt=0x%x", st.frame, sceneFbo, p.known ? 1 : 0, p.width, p.height, p.samples, p.format); }
         restore(saved);
         skip(st, kind);
         return;
@@ -659,6 +666,7 @@ Bind bindBuffers(State& st, GLint program) {
         const GLint unit = units->unit[k];
         Own& own = st.own[k];
         if (unit < 0) continue;
+        if (k == kDepth && st.frame % 120 == 0) logf("DEPTH bind: frame=%u program=%d samplerUnit=%d tex=%u valid=%d failed=%d", st.frame, program, unit, own.tex, own.valid ? 1 : 0, own.failed ? 1 : 0);
 
         if (!own.failed) {
             const bool fresh = st.copyFrame[k] != st.frame;
