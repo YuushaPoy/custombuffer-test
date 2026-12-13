@@ -86,6 +86,8 @@ constexpr int kTrackedUnits = 32;
 constexpr unsigned kRevalidateFrames = 60;
 constexpr unsigned kVerifyMask = 1023;
 constexpr GLenum GL_ATTACHMENT_RED_SIZE = 0x8212, GL_ATTACHMENT_ALPHA_SIZE = 0x8215;
+constexpr GLenum GL_ACTIVE_UNIFORMS = 0x8B86, GL_ACTIVE_UNIFORM_MAX_LENGTH = 0x8B87;
+constexpr GLenum GL_SAMPLER_2D = 0x8B5E, GL_SAMPLER_CUBE = 0x8B60, GL_SAMPLER_2D_SHADOW = 0x8B62;
 
 struct Gl {
     void (*BindFramebuffer)(GLenum, GLuint);
@@ -105,6 +107,8 @@ struct Gl {
     GLenum (*CheckFramebufferStatus)(GLenum);
     GLint (*GetUniformLocation)(GLuint, const char*);
     void (*GetUniformiv)(GLuint, GLint, GLint*);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);
+    void (*GetActiveUniform)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
     void (*GetUniformfv)(GLuint, GLint, float*);
     void (*GetIntegerv)(GLenum, GLint*);
     GLboolean (*IsEnabled)(GLenum);
@@ -246,6 +250,7 @@ struct State {
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
+    unsigned depthLookupLogs = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -618,6 +623,33 @@ GLint trackedTexture(State& st, GLint unit) {
     return v;
 }
 
+void logSamplerUniforms(GLuint program) {
+    if (!real.GetProgramiv || !real.GetActiveUniform) {
+        logf("DEPTH sampler scan unavailable: program=%u GetProgramiv=%d GetActiveUniform=%d",
+             program, real.GetProgramiv ? 1 : 0, real.GetActiveUniform ? 1 : 0);
+        return;
+    }
+    GLint count = 0, maxLength = 0;
+    real.GetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+    real.GetProgramiv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLength);
+    logf("DEPTH sampler scan: program=%u activeUniforms=%d maxName=%d", program, count, maxLength);
+    if (count <= 0) return;
+    std::vector<char> name(static_cast<std::size_t>(std::max(maxLength, 256)), '\0');
+    unsigned shown = 0;
+    for (GLint i = 0; i < count && shown < 32; ++i) {
+        GLsizei length = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        real.GetActiveUniform(program, static_cast<GLuint>(i), static_cast<GLsizei>(name.size()),
+                              &length, &size, &type, name.data());
+        if (type != GL_SAMPLER_2D && type != GL_SAMPLER_CUBE && type != GL_SAMPLER_2D_SHADOW) continue;
+        logf("DEPTH sampler uniform: program=%u index=%d name=%s type=0x%x size=%d",
+             program, i, name.data(), type, size);
+        ++shown;
+    }
+    if (shown == 0) logf("DEPTH sampler scan: program=%u no basic sampler uniforms listed", program);
+}
+
 const Units* unitsFor(State& st, GLuint program) {
     if (st.lastUnits && st.lastProgram == program) return st.lastUnits;
     auto known = st.unitsOf.find(program);
@@ -627,7 +659,11 @@ const Units* unitsFor(State& st, GLuint program) {
         const GLint depthLoc = real.GetUniformLocation(program, kSamplerName[kDepth]);
         GLint depthValue = -1;
         if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
-        if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
+        if (st.depthLookupLogs++ < 120) {
+            logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d",
+                 st.frame, program, depthLoc, u.unit[kDepth]);
+            if (depthLoc < 0) logSamplerUniforms(program);
+        }
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
         const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
@@ -1500,6 +1536,8 @@ bool installGlHooks() {
     LOAD(BindFramebuffer); LOAD(FramebufferTexture2D); LOAD(DrawElements); LOAD(DrawArrays); LOAD(DrawElementsInstanced); LOAD(DrawArraysInstanced);
     LOAD(GenTextures); LOAD(DeleteTextures); LOAD(BindTexture); LOAD(TexParameteri); LOAD(TexStorage2D); LOAD(ActiveTexture);
     LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetUniformfv);
+    real.GetProgramiv = reinterpret_cast<decltype(real.GetProgramiv)>(::dlsym(gles, "glGetProgramiv"));
+    real.GetActiveUniform = reinterpret_cast<decltype(real.GetActiveUniform)>(::dlsym(gles, "glGetActiveUniform"));
     LOAD(GetIntegerv); LOAD(IsEnabled); LOAD(Enable); LOAD(Disable); LOAD(GetError);
     LOAD(GetTexLevelParameteriv); LOAD(GetRenderbufferParameteriv); LOAD(BindRenderbuffer); LOAD(GetFramebufferAttachmentParameteriv);
     LOAD(UseProgram); LOAD(LinkProgram); LOAD(DeleteProgram); LOAD(DeleteFramebuffers); LOAD(DeleteRenderbuffers);
