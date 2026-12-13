@@ -624,6 +624,10 @@ const Units* unitsFor(State& st, GLuint program) {
     if (known == st.unitsOf.end()) {
         Units u;
         for (int k = 0; k < kKinds; ++k) u.unit[k] = lookupUnit(program, static_cast<Kind>(k));
+        const GLint depthLoc = real.GetUniformLocation(program, kSamplerName[kDepth]);
+        GLint depthValue = -1;
+        if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
+        if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
         const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
