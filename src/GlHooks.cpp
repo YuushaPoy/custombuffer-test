@@ -1396,6 +1396,8 @@ struct SlotPatch {
 std::vector<SlotPatch> gPatches;
 void* gInlineTarget = nullptr;
 void* gSwapInlineTarget = nullptr;
+void* gSwapDamageKhrInlineTarget = nullptr;
+void* gSwapDamageExtInlineTarget = nullptr;
 
 int protectionAt(std::uintptr_t address) {
     std::FILE* f = std::fopen("/proc/self/maps", "r");
@@ -1551,6 +1553,7 @@ bool installGlHooks() {
     gGetCurrentSurface = reinterpret_cast<void* (*)(int)>(::dlsym(RTLD_DEFAULT, "eglGetCurrentSurface"));
     int gotSlots = 0;
     bool eglViaGot = false, swapViaGot = false;
+    bool damageKhrViaGot = false, damageExtViaGot = false;
     const std::uintptr_t base = findModuleBase("libminecraftpe.so");
     if (base) {
         for (int i = 0; i < kSlotCount; ++i) {
@@ -1558,9 +1561,9 @@ bool installGlHooks() {
             if (i <= kDrawArraysInstanced) gotSlots += patched;
         }
         swapViaGot = patchImport(base, "eglSwapBuffers", reinterpret_cast<void*>(&eglSwapBuffersDetour), gSwapOrig) > 0;
-        const int damageKhr = patchImport(base, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), gSwapDamageKhrOrig);
-        const int damageExt = patchImport(base, "eglSwapBuffersWithDamageEXT", reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), gSwapDamageExtOrig);
-        logf("install: GOT swap=%d damageKHR=%d damageEXT=%d draw slots=%d", swapViaGot ? 1 : 0, damageKhr, damageExt, gotSlots);
+        damageKhrViaGot = patchImport(base, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), gSwapDamageKhrOrig) > 0;
+        damageExtViaGot = patchImport(base, "eglSwapBuffersWithDamageEXT", reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), gSwapDamageExtOrig) > 0;
+        logf("install: GOT swap=%d damageKHR=%d damageEXT=%d draw slots=%d", swapViaGot ? 1 : 0, damageKhrViaGot ? 1 : 0, damageExtViaGot ? 1 : 0, gotSlots);
         eglViaGot = patchImport(base, "eglGetProcAddress", reinterpret_cast<void*>(&eglGetProcAddressDetour), gEglOrig) > 0;
     }
 
@@ -1576,7 +1579,7 @@ bool installGlHooks() {
             }
         }
     }
-    bool swapInline = false;
+    bool swapInline = false, damageKhrInline = false, damageExtInline = false;
     if (!swapViaGot) {
         void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffers");
         if (swap) {
@@ -1588,10 +1591,34 @@ bool installGlHooks() {
             }
         }
     }
-
-    if (!swapViaGot && !swapInline) {
-        return false;
+    // Some Android render paths present exclusively through the damage
+    // extension. Hook its exported entry points too; relying only on
+    // eglGetProcAddress misses implementations that resolve them earlier.
+    if (!damageKhrViaGot) {
+        void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageKHR");
+        if (swap) {
+            void* original = nullptr;
+            if (pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), &original) == 0 && original) {
+                gSwapDamageKhrOrig.store(original);
+                gSwapDamageKhrInlineTarget = swap;
+                damageKhrInline = true;
+            }
+        }
     }
+    if (!damageExtViaGot) {
+        void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageEXT");
+        if (swap) {
+            void* original = nullptr;
+            if (pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), &original) == 0 && original) {
+                gSwapDamageExtOrig.store(original);
+                gSwapDamageExtInlineTarget = swap;
+                damageExtInline = true;
+            }
+        }
+    }
+    const bool anySwapHook = swapViaGot || damageKhrViaGot || damageExtViaGot || swapInline || damageKhrInline || damageExtInline;
+    logf("install: swap hooks regular=%d damageKHR=%d damageEXT=%d", swapViaGot || swapInline, damageKhrViaGot || damageKhrInline, damageExtViaGot || damageExtInline);
+    if (!anySwapHook) return false;
     if (gotSlots == 0 && !eglViaGot && !eglInline) {
         return false;
     }
@@ -1612,6 +1639,14 @@ void removeGlHooks() {
     if (gSwapInlineTarget) {
         (void)pl::memory::unhook(gSwapInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersDetour));
         gSwapInlineTarget = nullptr;
+    }
+    if (gSwapDamageKhrInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageKhrInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour));
+        gSwapDamageKhrInlineTarget = nullptr;
+    }
+    if (gSwapDamageExtInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageExtInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour));
+        gSwapDamageExtInlineTarget = nullptr;
     }
 }
 
