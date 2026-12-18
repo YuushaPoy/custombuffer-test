@@ -2,7 +2,7 @@ name: Build Custom Buffers Android
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, fix/shadowmap-native-compat]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
