@@ -54,6 +54,7 @@ constexpr GLenum GL_DEPTH_COMPONENT16 = 0x81A5, GL_DEPTH_COMPONENT24 = 0x81A6, G
                  GL_DEPTH24_STENCIL8 = 0x88F0, GL_DEPTH32F_STENCIL8 = 0x8CAD;
 constexpr GLenum GL_TEXTURE_COMPARE_MODE = 0x884C, GL_NONE = 0;
 constexpr GLenum GL_SCISSOR_TEST = 0x0C11, GL_RASTERIZER_DISCARD = 0x8C89, GL_VIEWPORT = 0x0BA2, GL_CURRENT_PROGRAM = 0x8B8D;
+constexpr GLenum GL_ACTIVE_UNIFORMS = 0x8B86;
 constexpr GLenum GL_RGBA8 = 0x8058, GL_RGB8 = 0x8051, GL_SRGB8_ALPHA8 = 0x8C43, GL_RGBA16F = 0x881A, GL_R11F_G11F_B10F = 0x8C3A,
                  GL_RGB10_A2 = 0x8059, GL_RGB565 = 0x8D62, GL_RGBA4 = 0x8056, GL_RGB5_A1 = 0x8057;
 constexpr GLenum GL_BACK = 0x0405, GL_SAMPLES = 0x80A9;
@@ -105,6 +106,8 @@ struct Gl {
     GLenum (*CheckFramebufferStatus)(GLenum);
     GLint (*GetUniformLocation)(GLuint, const char*);
     void (*GetUniformiv)(GLuint, GLint, GLint*);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);
+    void (*GetActiveUniform)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
     void (*GetUniformfv)(GLuint, GLint, float*);
     void (*GetIntegerv)(GLenum, GLint*);
     GLboolean (*IsEnabled)(GLenum);
@@ -246,6 +249,7 @@ struct State {
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
+    unsigned depthAuditPrograms = 0;
     Track tr;
     Probe probe[kKinds];
     unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -628,6 +632,24 @@ const Units* unitsFor(State& st, GLuint program) {
         GLint depthValue = -1;
         if (depthLoc >= 0) real.GetUniformiv(program, depthLoc, &depthValue);
         if (st.depthDebugLogs++ < 240) logf("DEPTH lookup: frame=%u program=%u loc=%d unit=%d", st.frame, program, depthLoc, u.unit[kDepth]);
+        // Audit the actual linked uniforms only for programs that use the screen buffer.
+        // This distinguishes a missing/renamed depth sampler from a failed texture bind.
+        if ((u.unit[kScreen] >= 0 || u.unit[kDepth] >= 0) && st.depthAuditPrograms < 16) {
+            GLint activeUniforms = 0;
+            real.GetProgramiv(program, GL_ACTIVE_UNIFORMS, &activeUniforms);
+            logf("DEPTH audit: frame=%u program=%u screenUnit=%d depthLoc=%d activeUniforms=%d",
+                 st.frame, program, u.unit[kScreen], depthLoc, activeUniforms);
+            for (GLint i = 0; i < activeUniforms; ++i) {
+                char name[256] = {};
+                GLsizei nameLength = 0;
+                GLint arraySize = 0;
+                GLenum uniformType = 0;
+                real.GetActiveUniform(program, static_cast<GLuint>(i), sizeof(name), &nameLength, &arraySize, &uniformType, name);
+                if (std::strstr(name, "Depth") || std::strstr(name, "depth") || std::strstr(name, "Screen") || std::strstr(name, "screen"))
+                    logf("DEPTH uniform: program=%u index=%d name=%s size=%d type=0x%x", program, i, name, arraySize, uniformType);
+            }
+            ++st.depthAuditPrograms;
+        }
         u.shadowPassLoc = real.GetUniformLocation(program, "ShadowPass");
         u.shadowResLoc = real.GetUniformLocation(program, "ShadowRes");
         const GLint sloc = real.GetUniformLocation(program, "s_ShadowMap");
@@ -1271,7 +1293,23 @@ void onSwap() {
     gFrame.fetch_add(1, std::memory_order_relaxed);
     gSwaps.fetch_add(1, std::memory_order_relaxed);
     State& st = state();
-    if (hasContext(st)) syncFrame(st);
+    if (!hasContext(st)) return;
+    syncFrame(st);
+
+    // The depth attachment is complete only after the scene has rendered.
+    // Capture it immediately before eglSwapBuffers, then reuse that finished
+    // frame's depth texture during the next frame's shader draws. Capturing
+    // from bindBuffers() instead sees the depth buffer before the first draw.
+    capture(st, kDepth);
+    if (st.own[kDepth].valid) {
+        st.copyFrame[kDepth] = st.frame;
+        st.drawsAtCopy[kDepth] = st.draws;
+        st.kindDraws[kDepth] = 0;
+        st.copiesThisFrame[kDepth] = 1;
+        st.capProgram[kDepth] = 0;
+        st.lastCopyAt[kDepth] = std::chrono::steady_clock::now();
+        logf("DEPTH frame capture: frame=%u tex=%u valid=1", st.frame, st.own[kDepth].tex);
+    }
 }
 
 using SwapFn = unsigned (*)(void*, void*);
@@ -1358,6 +1396,8 @@ struct SlotPatch {
 std::vector<SlotPatch> gPatches;
 void* gInlineTarget = nullptr;
 void* gSwapInlineTarget = nullptr;
+void* gSwapDamageKhrInlineTarget = nullptr;
+void* gSwapDamageExtInlineTarget = nullptr;
 
 int protectionAt(std::uintptr_t address) {
     std::FILE* f = std::fopen("/proc/self/maps", "r");
@@ -1499,7 +1539,7 @@ bool installGlHooks() {
 #define LOAD(n) load(real.n, "gl" #n)
     LOAD(BindFramebuffer); LOAD(FramebufferTexture2D); LOAD(DrawElements); LOAD(DrawArrays); LOAD(DrawElementsInstanced); LOAD(DrawArraysInstanced);
     LOAD(GenTextures); LOAD(DeleteTextures); LOAD(BindTexture); LOAD(TexParameteri); LOAD(TexStorage2D); LOAD(ActiveTexture);
-    LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetUniformfv);
+    LOAD(GenFramebuffers); LOAD(BlitFramebuffer); LOAD(CheckFramebufferStatus); LOAD(GetUniformLocation); LOAD(GetUniformiv); LOAD(GetProgramiv); LOAD(GetActiveUniform); LOAD(GetUniformfv);
     LOAD(GetIntegerv); LOAD(IsEnabled); LOAD(Enable); LOAD(Disable); LOAD(GetError);
     LOAD(GetTexLevelParameteriv); LOAD(GetRenderbufferParameteriv); LOAD(BindRenderbuffer); LOAD(GetFramebufferAttachmentParameteriv);
     LOAD(UseProgram); LOAD(LinkProgram); LOAD(DeleteProgram); LOAD(DeleteFramebuffers); LOAD(DeleteRenderbuffers);
@@ -1513,6 +1553,7 @@ bool installGlHooks() {
     gGetCurrentSurface = reinterpret_cast<void* (*)(int)>(::dlsym(RTLD_DEFAULT, "eglGetCurrentSurface"));
     int gotSlots = 0;
     bool eglViaGot = false, swapViaGot = false;
+    bool damageKhrViaGot = false, damageExtViaGot = false;
     const std::uintptr_t base = findModuleBase("libminecraftpe.so");
     if (base) {
         for (int i = 0; i < kSlotCount; ++i) {
@@ -1520,9 +1561,9 @@ bool installGlHooks() {
             if (i <= kDrawArraysInstanced) gotSlots += patched;
         }
         swapViaGot = patchImport(base, "eglSwapBuffers", reinterpret_cast<void*>(&eglSwapBuffersDetour), gSwapOrig) > 0;
-        const int damageKhr = patchImport(base, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), gSwapDamageKhrOrig);
-        const int damageExt = patchImport(base, "eglSwapBuffersWithDamageEXT", reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), gSwapDamageExtOrig);
-        logf("install: GOT swap=%d damageKHR=%d damageEXT=%d draw slots=%d", swapViaGot ? 1 : 0, damageKhr, damageExt, gotSlots);
+        damageKhrViaGot = patchImport(base, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), gSwapDamageKhrOrig) > 0;
+        damageExtViaGot = patchImport(base, "eglSwapBuffersWithDamageEXT", reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), gSwapDamageExtOrig) > 0;
+        logf("install: GOT swap=%d damageKHR=%d damageEXT=%d draw slots=%d", swapViaGot ? 1 : 0, damageKhrViaGot ? 1 : 0, damageExtViaGot ? 1 : 0, gotSlots);
         eglViaGot = patchImport(base, "eglGetProcAddress", reinterpret_cast<void*>(&eglGetProcAddressDetour), gEglOrig) > 0;
     }
 
@@ -1538,7 +1579,7 @@ bool installGlHooks() {
             }
         }
     }
-    bool swapInline = false;
+    bool swapInline = false, damageKhrInline = false, damageExtInline = false;
     if (!swapViaGot) {
         void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffers");
         if (swap) {
@@ -1550,10 +1591,34 @@ bool installGlHooks() {
             }
         }
     }
-
-    if (!swapViaGot && !swapInline) {
-        return false;
+    // Some Android render paths present exclusively through the damage
+    // extension. Hook its exported entry points too; relying only on
+    // eglGetProcAddress misses implementations that resolve them earlier.
+    if (!damageKhrViaGot) {
+        void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageKHR");
+        if (swap) {
+            void* original = nullptr;
+            if (pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour), &original) == 0 && original) {
+                gSwapDamageKhrOrig.store(original);
+                gSwapDamageKhrInlineTarget = swap;
+                damageKhrInline = true;
+            }
+        }
     }
+    if (!damageExtViaGot) {
+        void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageEXT");
+        if (swap) {
+            void* original = nullptr;
+            if (pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour), &original) == 0 && original) {
+                gSwapDamageExtOrig.store(original);
+                gSwapDamageExtInlineTarget = swap;
+                damageExtInline = true;
+            }
+        }
+    }
+    const bool anySwapHook = swapViaGot || damageKhrViaGot || damageExtViaGot || swapInline || damageKhrInline || damageExtInline;
+    logf("install: swap hooks regular=%d damageKHR=%d damageEXT=%d", swapViaGot || swapInline, damageKhrViaGot || damageKhrInline, damageExtViaGot || damageExtInline);
+    if (!anySwapHook) return false;
     if (gotSlots == 0 && !eglViaGot && !eglInline) {
         return false;
     }
@@ -1574,6 +1639,14 @@ void removeGlHooks() {
     if (gSwapInlineTarget) {
         (void)pl::memory::unhook(gSwapInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersDetour));
         gSwapInlineTarget = nullptr;
+    }
+    if (gSwapDamageKhrInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageKhrInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRDetour));
+        gSwapDamageKhrInlineTarget = nullptr;
+    }
+    if (gSwapDamageExtInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageExtInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTDetour));
+        gSwapDamageExtInlineTarget = nullptr;
     }
 }
 
