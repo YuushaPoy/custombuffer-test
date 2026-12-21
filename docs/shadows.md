@@ -112,9 +112,9 @@ Opaque and alpha-tested geometry cast into the opaque map. Transparent geometry 
 
 What the mod does for each caster draw, in order:
 
-1. Binds the shadow framebuffer, turns off scissor, enables depth test and polygon offset.
+1. Binds the shadow framebuffer, turns off the game's scissor, enables depth test and polygon offset, and forces the depth range to 0..1 (the game's own range is put back afterwards).
 2. On the first caster draw of a frame, clears the depth atlas to 1.0.
-3. Sets viewport to `(0, 0, size, size)` and `ShadowPass.y = 0` to render Cascade 0 (near cascade).
+3. Sets viewport and scissor to `(0, 0, size, size)` and `ShadowPass.y = 0` to render Cascade 0 (near cascade). Each cascade is scissored to its own atlas tile, so a cascade can never write into a neighbouring tile.
 4. Sets viewport to `(size, 0, size, size)` and `ShadowPass.y = 1` to render Cascade 1 (mid cascade).
 5. Sets viewport to `(size * 2, 0, size, size)` and `ShadowPass.y = 2` to render Cascade 2 (far cascade).
 6. Restores original viewport and GL state.
@@ -422,6 +422,10 @@ In `Actor/fragment.sc`, the normal is passed directly into `shadowLit()`:
 ---
 
 ## Troubleshooting
+
+The mod writes `SHADOW ...` lines to `CustomBuffers.log` (in the game's `Android/data/<package>/files/` folder): one per material that casts
+(its `ShadowRes` and `ShadowCull` values, which must match between `RenderChunk` and `Actor`) and a status line every 300 frames
+(map size, depth format, caster/culled draw counts, depth range, face culling state).
 
 | Problem | Likely cause and fix |
 | --- | --- |

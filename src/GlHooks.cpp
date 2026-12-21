@@ -63,6 +63,7 @@ constexpr GLenum GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE = 0x8CD3, GL_FR
 constexpr GLenum GL_DEPTH_FUNC = 0x0B74, GL_DEPTH_WRITEMASK = 0x0B72, GL_DEPTH_TEST = 0x0B71, GL_DEPTH_CLEAR_VALUE = 0x0B73;
 constexpr GLenum GL_POLYGON_OFFSET_FILL = 0x8037, GL_LESS = 0x0201;
 constexpr GLenum GL_BLEND = 0x0BE2, GL_COLOR_WRITEMASK = 0x0C23, GL_COLOR_CLEAR_VALUE = 0x0C22;
+constexpr GLenum GL_SCISSOR_BOX = 0x0C10, GL_DEPTH_RANGE = 0x0B70, GL_CULL_FACE = 0x0B44, GL_FRONT_FACE = 0x0B46, GL_CULL_FACE_MODE = 0x0B45;
 constexpr int kEglDraw = 0x3059;
 // ---- shadow maps ----
 // Three maps, the same split Iris/OptiFine use for transparent shadows:
@@ -139,6 +140,8 @@ struct Gl {
     void (*ClearColor)(float, float, float, float);
     void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
     void (*GetBooleanv)(GLenum, GLboolean*);
+    void (*Scissor)(GLint, GLint, GLsizei, GLsizei);   // optional, loaded separately
+    void (*DepthRangef)(float, float);                  // optional, loaded separately
 };
 Gl real{};
 
@@ -234,6 +237,7 @@ struct Units {
         float radius = 0.0f, limit = 0.0f, lx = 0.0f, ly = 1.0f;
     };
     mutable Cull cull;
+    mutable bool shadowLogged = false;   // the program's ShadowRes / ShadowCull values were written to the log
 };
 struct Shadow {
     GLuint tex[2] = {0, 0};
@@ -250,6 +254,9 @@ struct Shadow {
     GLuint allTex[2] = {0, 0}, colorTex[2] = {0, 0}, allFbo[2] = {0, 0};
     bool allCreated = false, allFailed = false, allReadValid = false;
     unsigned allFrame = 0xFFFFFFFFu;    // frame in which the all-casters map was started (depth copied, colour cleared)
+    unsigned casts = 0, culled = 0;     // caster draws / culled chunk draws since the last diagnostic log line
+    unsigned logFrame = 0xFFFFFFFFu;
+    unsigned logCount = 0;
 };
 struct Probe {
     bool known = false, ok = false;
@@ -274,6 +281,7 @@ struct State {
     unsigned long long drawsAtSync = 0;
     unsigned capOk = 0, capSkip = 0, fbUsed = 0, skipLogs = 0;
     unsigned depthDebugLogs = 0;
+    unsigned shadowProgramLogs = 0;
     unsigned depthCandidateLogs = 0;
     unsigned depthFoundLogs = 0;
     Track tr;
@@ -813,7 +821,10 @@ void releaseShadow(State& st) {
     const unsigned frame = sh.sizeFrame;
     const int wantedSize = sh.wantedSize;
     const GLenum wantedFormat = sh.wantedFormat;
+    const unsigned logFrame = sh.logFrame, logCount = sh.logCount;
     sh = Shadow{};
+    sh.logFrame = logFrame;
+    sh.logCount = logCount;
     sh.sizeFrame = frame;
     sh.wantedSize = wantedSize;
     sh.wantedFormat = wantedFormat;
@@ -976,7 +987,20 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     const bool opaque = units->shadowPassLoc >= 0;
     const bool transparent = !opaque && units->transPassLoc >= 0;
     if (!opaque && !transparent) return;
-    if (cullsOutsideMap(st, static_cast<GLuint>(bind.program), units, instanced)) return;   // nothing of it can land in the map
+    if (cullsOutsideMap(st, static_cast<GLuint>(bind.program), units, instanced)) {   // nothing of it can land in the map
+        ++st.sh.culled;
+        return;
+    }
+    if (!units->shadowLogged && st.shadowProgramLogs < 24) {
+        // what each material really asks for; a RenderChunk / Actor pair with different values breaks the shared map
+        units->shadowLogged = true;
+        ++st.shadowProgramLogs;
+        float res[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cull[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (units->shadowResLoc >= 0) real.GetUniformfv(static_cast<GLuint>(bind.program), units->shadowResLoc, res);
+        if (units->cullLoc >= 0) real.GetUniformfv(static_cast<GLuint>(bind.program), units->cullLoc, cull);
+        logf("SHADOW program=%d kind=%s ShadowRes=(%g,%g) ShadowCull=(%g,%g,%g) receives=%d instanced=%d",
+             bind.program, opaque ? "opaque" : "transparent", res[0], res[1], cull[0], cull[1], cull[2], units->shadowSampler >= 0 ? 1 : 0, instanced ? 1 : 0);
+    }
     if (st.sh.sizeFrame != st.frame) {
         st.sh.sizeFrame = st.frame;
         int wanted = 0;
@@ -989,6 +1013,23 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (!ensureShadow(st, st.sh.wantedSize ? st.sh.wantedSize : kShadowSize)) return;
     if (transparent && !ensureAllCasters(st)) return;
     Shadow& sh = st.sh;
+    ++sh.casts;
+    if (sh.logFrame != st.frame && (st.frame % 300 == 0 || sh.logCount < 3) && sh.logCount < 60) {
+        sh.logFrame = st.frame;
+        ++sh.logCount;
+        float dr[2] = {0.0f, 1.0f};
+        GLint frontFace = 0, cullMode = 0, depthFn = 0, vp[4] = {0, 0, 0, 0}, fbo = 0;
+        real.GetFloatv(GL_DEPTH_RANGE, dr);
+        real.GetIntegerv(GL_FRONT_FACE, &frontFace);
+        real.GetIntegerv(GL_DEPTH_FUNC, &depthFn);
+        real.GetIntegerv(GL_CULL_FACE_MODE, &cullMode);
+        real.GetIntegerv(GL_VIEWPORT, vp);
+        real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+        logf("SHADOW frame=%u size=%d fmt=0x%x castDraws=%u culledDraws=%u readValid=%d allCreated=%d depthRange=%g,%g cull=%d mode=0x%x front=0x%x depthFunc=0x%x viewport=%d,%d %dx%d fbo=%d",
+             st.frame, sh.size, sh.format, sh.casts, sh.culled, sh.readValid ? 1 : 0, sh.allCreated ? 1 : 0, dr[0], dr[1],
+             real.IsEnabled(GL_CULL_FACE) ? 1 : 0, cullMode, frontFace, depthFn, vp[0], vp[1], vp[2], vp[3], fbo);
+        sh.casts = sh.culled = 0;
+    }
 
     GLint drawFbo = 0, depthFunc = 0, depthMask = 0, viewport[4] = {0, 0, 0, 0};
     float clearDepth = 1.0f;
@@ -1000,6 +1041,16 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     real.GetIntegerv(GL_DEPTH_FUNC, &depthFunc);
     real.GetIntegerv(GL_DEPTH_WRITEMASK, &depthMask);
     const GLboolean scissor = real.IsEnabled(GL_SCISSOR_TEST), discard = real.IsEnabled(GL_RASTERIZER_DISCARD);
+    GLint scissorBox[4] = {0, 0, 0, 0};
+    if (scissor && real.Scissor) real.GetIntegerv(GL_SCISSOR_BOX, scissorBox);
+    // The shadow depth range must be 0..1 like the shader assumes (and like the map is cleared to); restored afterwards
+    float depthRange[2] = {0.0f, 1.0f};
+    bool depthRangeChanged = false;
+    if (real.DepthRangef) {
+        real.GetFloatv(GL_DEPTH_RANGE, depthRange);
+        depthRangeChanged = depthRange[0] != 0.0f || depthRange[1] != 1.0f;
+        if (depthRangeChanged) real.DepthRangef(0.0f, 1.0f);
+    }
     const GLboolean depthTest = real.IsEnabled(GL_DEPTH_TEST), polyOffset = real.IsEnabled(GL_POLYGON_OFFSET_FILL);
     // colour state is only touched while drawing into the all-casters map
     const bool colour = transparent || (opaque && sh.allCreated && sh.allFrame == st.frame);
@@ -1033,8 +1084,18 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
         real.ClearDepthf(clearDepth);
     }
 
+    bool tileScissor = false;   // scissor enabled by us for the cascade tiles (the game's own scissor state is restored below)
     auto drawCascade = [&](int cascade, GLint passLoc) {
         real.Viewport(cascade * sh.size, 0, sh.size, sh.size);
+        if (real.Scissor) {
+            // Keep every cascade inside its own tile of the atlas, whatever the driver does with guard bands:
+            // a stray fragment of the near cascade would otherwise paint wrong occluders into the mid / far tiles.
+            if (!tileScissor) {
+                real.Enable(GL_SCISSOR_TEST);
+                tileScissor = true;
+            }
+            real.Scissor(cascade * sh.size, 0, sh.size, sh.size);
+        }
         real.Uniform4f(passLoc, 1.0f, static_cast<float>(cascade), 0.0f, 0.0f);
         redraw();
     };
@@ -1077,13 +1138,16 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
         real.ClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
         setEnabled(GL_BLEND, blend);
     }
+    if (tileScissor && !scissor) real.Disable(GL_SCISSOR_TEST);
+    if (scissor && real.Scissor) real.Scissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+    if (depthRangeChanged) real.DepthRangef(depthRange[0], depthRange[1]);
     if (!polyOffset) real.Disable(GL_POLYGON_OFFSET_FILL);
     if (!depthMask) real.DepthMask(0);
     if (static_cast<GLenum>(depthFunc) != GL_LESS) real.DepthFunc(static_cast<GLenum>(depthFunc));
     if (!depthTest) real.Disable(GL_DEPTH_TEST);
     if (discard) real.Enable(GL_RASTERIZER_DISCARD);
     if (scissor) real.Enable(GL_SCISSOR_TEST);
-    if (!sameViewport) real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);   // always: the last cascade left its own viewport behind
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
     // Our calls were validated when the maps were created; draining the error queue after every single draw is a
     // driver round trip, so only do it for the first draws (keeps a one-off error from reaching the game's own checks).
@@ -1538,6 +1602,8 @@ bool installGlHooks() {
     LOAD(Uniform4f); LOAD(Viewport); LOAD(Clear); LOAD(ClearDepthf); LOAD(DepthMask); LOAD(DepthFunc); LOAD(DrawBuffers); LOAD(PolygonOffset); LOAD(GetFloatv); LOAD(ClearColor); LOAD(ColorMask); LOAD(GetBooleanv);
 #undef LOAD
     real.ProgramBinary = reinterpret_cast<decltype(real.ProgramBinary)>(::dlsym(gles, "glProgramBinary"));
+    real.Scissor = reinterpret_cast<decltype(real.Scissor)>(::dlsym(gles, "glScissor"));
+    real.DepthRangef = reinterpret_cast<decltype(real.DepthRangef)>(::dlsym(gles, "glDepthRangef"));
     if (!complete) return false;
 
     gGetCurrentContext = reinterpret_cast<void* (*)()>(::dlsym(RTLD_DEFAULT, "eglGetCurrentContext"));

@@ -1,6 +1,7 @@
 // Host-side check of the hook logic against a fake GL (no device needed):
 //   g++ -std=c++20 -O1 -Iinclude -Ivendor tests/fake_gl_test.cpp -o /tmp/fake_gl_test -ldl && /tmp/fake_gl_test
 #include "../src/GlHooks.cpp"
+#include <array>
 #include <cstdio>
 #include <map>
 #include <thread>
@@ -15,7 +16,7 @@ using G = buffers::GLenum;
 std::map<std::string,int> calls;
 int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextTex=100, nextFbo=10;
 int bound[32];
-unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200};
+unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
 int sceneTexSamples=0; bool fboComplete=true; int progUnit[16][2]; // [prog][kind]
 int drawSeenUnit3=-1; int errorOnce=0;
@@ -23,7 +24,7 @@ int drawSeenUnit3=-1; int errorOnce=0;
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
   switch(p){case 0x8B8D:*v=curProgram;break;case 0x84E0:*v=0x84C0+active;break;case 0x8069:*v=bound[active];break;
   case 0x8CA6:*v=drawFbo;break;case 0x8CAA:*v=readFbo;break;case 0x8CA7:*v=rb;break;case 0x0BA2:for(int i=0;i<4;i++)v[i]=vp[i];break;
-  case 0x0C02:*v=readBuffer;break;case 0x0B74:*v=depthFunc;break;case 0x0B72:*v=depthMask;break;case 0x80A9:*v=0;break;default:*v=0;} }
+  case 0x0C10:for(int i=0;i<4;i++)v[i]=scBox[i];break;case 0x0C02:*v=readBuffer;break;case 0x0B74:*v=depthFunc;break;case 0x0B72:*v=depthMask;break;case 0x80A9:*v=0;break;default:*v=0;} }
 unsigned char IsEnabled(G c){C("IsEnabled"); return c==0x0C11?scissorOn:(c==0x0B71?depthTest:(c==0x8037?polyOff:(c==0x0BE2?blendOn:0)));}
 void Enable(G c){C("Enable"); if(c==0x0C11)scissorOn=1; if(c==0x0B71)depthTest=1; if(c==0x8037)polyOff=1; if(c==0x0BE2)blendOn=1;}
 void Disable(G c){C("Disable"); if(c==0x0C11)scissorOn=0; if(c==0x0B71)depthTest=0; if(c==0x8037)polyOff=0; if(c==0x0BE2)blendOn=0;}
@@ -53,12 +54,13 @@ void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
 void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
 void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530) shadowPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int,const G*){C("DrawBuffers");} void PolygonOffset(float,float){C("PolygonOffset");}
-void GetFloatv(G p,float*v){C("GetFloatv"); v[0]=1.0f; if(p==0x0C22){ v[1]=v[2]=v[3]=0.5f; } }   // only the colour clear value has 4 components
+void GetFloatv(G p,float*v){C("GetFloatv"); v[0]=1.0f; if(p==0x0C22){ v[1]=v[2]=v[3]=0.5f; } if(p==0x0B70){ v[0]=depthRange[0]; v[1]=depthRange[1]; } }
+void Scissor(int x,int y,int w,int h){C("Scissor"); scBox[0]=x;scBox[1]=y;scBox[2]=w;scBox[3]=h;} void DepthRangef(float n,float f){C("DepthRangef"); depthRange[0]=n;depthRange[1]=f;}   // only the colour clear value has 4 components
 void ColorMask(unsigned char,unsigned char,unsigned char,unsigned char){C("ColorMask");} void ClearColor(float,float,float,float){C("ClearColor");} void GetBooleanv(G,unsigned char*v){C("GetBooleanv"); for(int i=0;i<4;i++) v[i]=(unsigned char)colorMaskOn;}
 void ReadBuffer(G b){C("ReadBuffer");readBuffer=b;} void DrawArrays(G,int,int){} void DrawElementsInstanced(G,int,G,const void*,int){} void DrawArraysInstanced(G,int,int,int){}
 void UseProgram(unsigned p){C("UseProgram");curProgram=p;} void LinkProgram(unsigned){} void DeleteProgram(unsigned){}
@@ -80,7 +82,7 @@ int main(){
   r.GetTexLevelParameteriv=fake::GetTexLevelParameteriv; r.GetRenderbufferParameteriv=fake::GetRenderbufferParameteriv; r.BindRenderbuffer=fake::BindRenderbuffer;
   r.GetFramebufferAttachmentParameteriv=fake::GetFramebufferAttachmentParameteriv; r.UseProgram=fake::UseProgram; r.LinkProgram=fake::LinkProgram; r.DeleteProgram=fake::DeleteProgram;
   r.DeleteFramebuffers=fake::DeleteFramebuffers; r.DeleteRenderbuffers=fake::DeleteRenderbuffers;
-  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv;
+  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv; r.Scissor=fake::Scissor; r.DepthRangef=fake::DepthRangef;
   gGetCurrentContext=[]()->void*{return fakeCtx;}; gActive=true;
   fake::drawFbo=2; fake::readFbo=2; fake::active=0;
   for(int i=0;i<32;i++)fake::bound[i]=0;
@@ -159,6 +161,10 @@ int main(){
     CHECK(fake::drawFbo==2 && fake::vp[2]==2400);                  // FBO + viewport restored
     CHECK(fake::depthFunc==0x0203 && fake::depthMask==0 && fake::scissorOn==1 && fake::depthTest==1 && fake::polyOff==0); // state restored
     CHECK(fake::bound[4]==66 && fake::active==0);                  // game's texture restored
+    CHECK(fake::scissorAtDraw==1 && fake::cascadeScissors.size()==3);   // every cascade is scissored to its own atlas tile
+    CHECK(fake::cascadeScissors[0]==(std::array<int,4>{0,0,kShadowSize,kShadowSize}) && fake::cascadeScissors[1]==(std::array<int,4>{kShadowSize,0,kShadowSize,kShadowSize}) && fake::cascadeScissors[2]==(std::array<int,4>{2*kShadowSize,0,kShadowSize,kShadowSize}));
+    CHECK(fake::scBox[2]==2400 && fake::scBox[3]==1200 || fake::scBox[0]==0);   // scissor box restored (game scissor was on)
+    CHECK(fake::vp[0]==0 && fake::vp[1]==0 && fake::vp[2]==2400 && fake::vp[3]==1200);   // viewport restored even after the last cascade
     CHECK(fake::calls["Clear"]==1);
     drawElementsDetour(4,6,0x1403,nullptr);   // second draw, same frame: no second clear
     CHECK(fake::calls["Clear"]==1 && fake::shadowDraws==6);
@@ -173,9 +179,9 @@ int main(){
     // program without ShadowPass is never cast
     useProgramDetour(6); fake::shadowDraws=0; drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::shadowDraws==0);
     // resolution comes from the material's ShadowRes.x and is applied once per frame
-    { useProgramDetour(7); fake::settingsX=1024.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } fake::shadowDraws=0;
+    { useProgramDetour(7); fake::settingsX=512.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } } fake::shadowDraws=0;
       drawElementsDetour(4,6,0x1403,nullptr);
-      CHECK(state().sh.size==1024 && fake::shadowDrawVp==1024 && fake::shadowDraws==3);   // maps recreated at the new size
+      CHECK(state().sh.size==512 && fake::shadowDrawVp==512 && fake::shadowDraws==3);   // maps recreated at the new size
       CHECK(!state().sh.readValid);                                                       // old-size map is never read
       fake::settingsX=99999.0f; { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
       drawElementsDetour(4,6,0x1403,nullptr);
@@ -186,6 +192,14 @@ int main(){
       fake::calls.clear(); drawElementsDetour(4,6,0x1403,nullptr);
       CHECK(fake::calls["GetUniformfv"]==0);                                              // only read once per frame
     }
+    // game with its own scissor off and a reversed depth range: tile scissor is switched off again, depth range is put back
+    { fake::scissorOn=0; fake::depthRange[0]=1.0f; fake::depthRange[1]=0.0f; fake::cascadeScissors.clear(); fake::calls.clear();
+      { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
+      drawElementsDetour(4,6,0x1403,nullptr);
+      CHECK(fake::scissorOn==0 && fake::cascadeScissors.size()==3);
+      CHECK(fake::depthRange[0]==1.0f && fake::depthRange[1]==0.0f);            // restored
+      CHECK(fake::calls["DepthRangef"]==2);                                      // 0..1 for the casts, then back
+      fake::depthRange[0]=0.0f; fake::depthRange[1]=1.0f; fake::scissorOn=1; }
     std::printf("shadow pass checks done\n"); }
 
   // ---------------- transparent casters (all-casters map + colour) ----------------
