@@ -423,6 +423,9 @@ In `Actor/fragment.sc`, the normal is passed directly into `shadowLit()`:
 
 ## Troubleshooting
 
+Minecraft's own renderer also has a `ShadowPass` uniform and an `s_ShadowMap` sampler. The mod only treats a program as a
+Custom Buffers caster or receiver when it also declares `ShadowRes` (or `ShadowCull`); programs without them keep Minecraft's native shadow map.
+
 The mod writes `SHADOW ...` lines to `CustomBuffers.log` (in the game's `Android/data/<package>/files/` folder): one per material that casts
 (its `ShadowRes` and `ShadowCull` values, which must match between `RenderChunk` and `Actor`) and a status line every 300 frames
 (map size, depth format, caster/culled draw counts, depth range, face culling state).

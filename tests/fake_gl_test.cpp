@@ -44,7 +44,8 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==7){ if(!strcmp(n,"ShadowPass")) return 500; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"ShadowRes")) return 502; return -1; }
   if(p==8){ if(!strcmp(n,"ShadowTransparentPass")) return 510; if(!strcmp(n,"ShadowRes")) return 502; return -1; }   // transparent caster
   if(p==10){ if(!strcmp(n,"ShadowPass")) return 530; if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"ShadowCull")) return 531; if(!strcmp(n,"GameTimeOfDay")) return 532; if(!strcmp(n,"u_model")) return 533; return -1; }   // terrain caster with culling
-  if(p==9){ if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
+  if(p==11){ if(!strcmp(n,"ShadowPass")) return 540; if(!strcmp(n,"s_ShadowMap")) return 501; return -1; }   // Minecraft native program: ShadowPass + s_ShadowMap, no ShadowRes
+  if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
 float settingsX=0.0f, settingsY=0.0f;
 float modelM[16]; float timeOfDay=0.0f; float cullZ=1.0f;
@@ -55,7 +56,7 @@ void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
 void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
 void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
-void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530) shadowPassVal=(int)x;}
+void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int,const G*){C("DrawBuffers");} void PolygonOffset(float,float){C("PolygonOffset");}
@@ -200,6 +201,12 @@ int main(){
       CHECK(fake::depthRange[0]==1.0f && fake::depthRange[1]==0.0f);            // restored
       CHECK(fake::calls["DepthRangef"]==2);                                      // 0..1 for the casts, then back
       fake::depthRange[0]=0.0f; fake::depthRange[1]=1.0f; fake::scissorOn=1; }
+    // Minecraft's own program (ShadowPass + s_ShadowMap but no ShadowRes / ShadowCull) is neither replayed nor given our map
+    { state().sh=Shadow{}; state().unitsOf.clear(); state().lastUnits=nullptr; state().lastProgram=0; fake::bound[4]=66; fake::shadowDraws=0;
+      useProgramDetour(11); { State& st=state(); { gFrame.fetch_add(1); syncFrame(st); } }
+      drawElementsDetour(4,6,0x1403,nullptr);
+      CHECK(fake::shadowDraws==0 && !state().sh.created);                        // no caster redraw, no maps created
+      CHECK(fake::bound[4]==66); }
     std::printf("shadow pass checks done\n"); }
 
   // ---------------- transparent casters (all-casters map + colour) ----------------

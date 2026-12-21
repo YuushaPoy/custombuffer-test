@@ -238,6 +238,9 @@ struct Units {
     };
     mutable Cull cull;
     mutable bool shadowLogged = false;   // the program's ShadowRes / ShadowCull values were written to the log
+    // Minecraft's own renderer (Vibrant Visuals) also has a "ShadowPass" uniform and an "s_ShadowMap" sampler. Only programs that
+    // opt into this mod's atlas contract by declaring ShadowRes (or ShadowCull) are cast or get the maps; native ones are left alone.
+    bool customShadow() const { return shadowResLoc >= 0 || cullLoc >= 0; }
 };
 struct Shadow {
     GLuint tex[2] = {0, 0};
@@ -768,12 +771,13 @@ Bind bindBuffers(State& st, GLint program) {
         unitOut = unit;
     };
     const int rd = st.sh.write ^ 1;
-    bindExtra(units->shadowSampler, st.sh.readValid ? st.sh.tex[rd] : 0, bind.shadowUnit, bind.prevShadow);
+    const bool customShadow = units->customShadow();   // never replace Minecraft's native s_ShadowMap
+    bindExtra(customShadow ? units->shadowSampler : -1, st.sh.readValid ? st.sh.tex[rd] : 0, bind.shadowUnit, bind.prevShadow);
     // Without transparent casters in that frame the all-casters depth IS the opaque depth, so hand out the opaque map
     // (a white texture here would read as "nothing in the way" and wipe out every opaque shadow). Colour: white.
     const bool allOk = st.sh.readValid && st.sh.allReadValid;
-    bindExtra(units->allSampler, allOk ? st.sh.allTex[rd] : (st.sh.readValid ? st.sh.tex[rd] : 0), bind.allUnit, bind.prevAll);
-    bindExtra(units->colorSampler, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
+    bindExtra(customShadow ? units->allSampler : -1, allOk ? st.sh.allTex[rd] : (st.sh.readValid ? st.sh.tex[rd] : 0), bind.allUnit, bind.prevAll);
+    bindExtra(customShadow ? units->colorSampler : -1, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
     // the ScreenBuffer texture still holds last frame's copy until this frame's first capture overwrites it
     const Own& scr = st.own[kScreen];
     const bool prevOk = !scr.failed && scr.valid && scr.tex;
@@ -984,8 +988,10 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (bind.program <= 0) return;
     State& st = state();
     const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
-    const bool opaque = units->shadowPassLoc >= 0;
-    const bool transparent = !opaque && units->transPassLoc >= 0;
+    // ShadowPass is also used by Minecraft's own renderer: only replay programs that opt into this mod's contract
+    const bool customShadow = units->customShadow();
+    const bool opaque = customShadow && units->shadowPassLoc >= 0;
+    const bool transparent = customShadow && !opaque && units->transPassLoc >= 0;
     if (!opaque && !transparent) return;
     if (cullsOutsideMap(st, static_cast<GLuint>(bind.program), units, instanced)) {   // nothing of it can land in the map
         ++st.sh.culled;
