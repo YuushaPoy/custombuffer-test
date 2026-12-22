@@ -159,17 +159,28 @@ std::atomic_bool gActive{false};
 std::atomic<unsigned> gFrame{0};
 std::atomic<unsigned> gSwaps{0};
 #if defined(__ANDROID__)
-FILE* openLogFile() {
+constexpr int kLogFiles = 4;
+// Android 15 hides Android/data from file managers, so the log is written to every place that opens:
+// the app folder, games/com.mojang, Download and the storage root (whichever the game is allowed to write)
+int openLogFiles(FILE** out) {
     char cmd[256] = {0};
     if (FILE* f = std::fopen("/proc/self/cmdline", "r")) {
         std::size_t n = std::fread(cmd, 1, sizeof(cmd) - 1, f);
         cmd[n] = '\0';
         std::fclose(f);
     }
-    if (!cmd[0]) return nullptr;
     char path[512];
-    std::snprintf(path, sizeof(path), "/sdcard/Android/data/%s/files/CustomBuffers.log", cmd);
-    return std::fopen(path, "w");
+    int count = 0;
+    if (cmd[0]) {
+        std::snprintf(path, sizeof(path), "/sdcard/Android/data/%s/files/CustomBuffers.log", cmd);
+        if (FILE* f = std::fopen(path, "w")) out[count++] = f;
+    }
+    static const char* const kShared[] = {"/sdcard/games/com.mojang/CustomBuffers.log", "/sdcard/Download/CustomBuffers.log", "/sdcard/CustomBuffers.log"};
+    for (const char* shared : kShared) {
+        if (count >= kLogFiles) break;
+        if (FILE* f = std::fopen(shared, "w")) out[count++] = f;
+    }
+    return count;
 }
 #endif
 void logf(const char* fmt, ...) {
@@ -182,15 +193,18 @@ void logf(const char* fmt, ...) {
     __android_log_print(ANDROID_LOG_INFO, "CustomBuffers", "%s", buf);
     static std::atomic<int> lines{0};
     static std::atomic<int> state{0};
-    static FILE* file = nullptr;
+    static FILE* files[kLogFiles] = {nullptr, nullptr, nullptr, nullptr};
+    static int fileCount = 0;
     int expected = 0;
     if (state.compare_exchange_strong(expected, 1)) {
-        file = openLogFile();
+        fileCount = openLogFiles(files);
         state.store(2);
     }
-    if (state.load() == 2 && file && lines.fetch_add(1) < 1500) {
-        std::fprintf(file, "%s\n", buf);
-        std::fflush(file);
+    if (state.load() == 2 && fileCount > 0 && lines.fetch_add(1) < 1500) {
+        for (int i = 0; i < fileCount; ++i) {
+            std::fprintf(files[i], "%s\n", buf);
+            std::fflush(files[i]);
+        }
     }
 #else
     (void)fmt;
