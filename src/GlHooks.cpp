@@ -1045,8 +1045,8 @@ void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
         real.GetIntegerv(GL_CULL_FACE_MODE, &cullMode);
         real.GetIntegerv(GL_VIEWPORT, vp);
         real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
-        logf("SHADOW frame=%u size=%d fmt=0x%x castDraws=%u culledDraws=%u readValid=%d allCreated=%d depthRange=%g,%g cull=%d mode=0x%x front=0x%x depthFunc=0x%x viewport=%d,%d %dx%d fbo=%d",
-             st.frame, sh.size, sh.format, sh.casts, sh.culled, sh.readValid ? 1 : 0, sh.allCreated ? 1 : 0, dr[0], dr[1],
+        logf("SHADOW frame=%u swaps=%u size=%d fmt=0x%x castDraws=%u culledDraws=%u readValid=%d allCreated=%d depthRange=%g,%g cull=%d mode=0x%x front=0x%x depthFunc=0x%x viewport=%d,%d %dx%d fbo=%d",
+             st.frame, gSwaps.load(), sh.size, sh.format, sh.casts, sh.culled, sh.readValid ? 1 : 0, sh.allCreated ? 1 : 0, dr[0], dr[1],
              real.IsEnabled(GL_CULL_FACE) ? 1 : 0, cullMode, frontFace, depthFn, vp[0], vp[1], vp[2], vp[3], fbo);
         sh.casts = sh.culled = 0;
     }
@@ -1225,7 +1225,13 @@ void verifyTracking(State& st) {
 
 void endFrame(State& st);
 void syncFrame(State& st) {
-    if (st.draws - st.drawsAtSync > 40000) gFrame.fetch_add(1, std::memory_order_relaxed);
+    if (st.draws - st.drawsAtSync > 40000) {
+        gFrame.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic_bool warned{false};
+        if (gSwaps.load(std::memory_order_relaxed) == 0 && !warned.exchange(true)) {
+            logf("WARNING: no eglSwapBuffers seen after %llu draws, frame boundaries are guessed (shadow map will smear)", st.draws);
+        }
+    }
     const unsigned g = gFrame.load(std::memory_order_relaxed);
     if (st.frame == g) return;
     st.drawsAtSync = st.draws;
@@ -1384,27 +1390,60 @@ void endFrame(State& st) {
 void onSwap() {
     if (!gActive.load(std::memory_order_relaxed)) return;
     gFrame.fetch_add(1, std::memory_order_relaxed);
-    gSwaps.fetch_add(1, std::memory_order_relaxed);
+    if (gSwaps.fetch_add(1, std::memory_order_relaxed) == 0) logf("first swap seen: frames are counted per eglSwapBuffers");
     State& st = state();
     if (hasContext(st)) syncFrame(st);
 }
 
+// A swap can be reached through several hooks at once (import table, eglGetProcAddress pointer, inline hook of libEGL),
+// and one hooked swap can call another. The outermost one counts the frame, nested ones must not.
+thread_local bool tInSwap = false;
+struct SwapScope {
+    bool outer;
+    SwapScope() : outer(!tInSwap) {
+        if (outer) {
+            tInSwap = true;
+            onSwap();
+        }
+    }
+    ~SwapScope() {
+        if (outer) tInSwap = false;
+    }
+};
+
 using SwapFn = unsigned (*)(void*, void*);
 unsigned eglSwapBuffersDetour(void* display, void* surface) {
-    onSwap();
+    SwapScope scope;
     auto original = reinterpret_cast<SwapFn>(gSwapOrig.load(std::memory_order_acquire));
     return original ? original(display, surface) : 0;
 }
 using SwapDamageFn = unsigned (*)(void*, void*, void*, int);
 std::atomic<void*> gSwapDamageKhrOrig{nullptr}, gSwapDamageExtOrig{nullptr};
 unsigned eglSwapBuffersWithDamageKHRDetour(void* display, void* surface, void* rects, int n) {
-    onSwap();
+    SwapScope scope;
     auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageKhrOrig.load(std::memory_order_acquire));
     return original ? original(display, surface, rects, n) : 0;
 }
 unsigned eglSwapBuffersWithDamageEXTDetour(void* display, void* surface, void* rects, int n) {
-    onSwap();
+    SwapScope scope;
     auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageExtOrig.load(std::memory_order_acquire));
+    return original ? original(display, surface, rects, n) : 0;
+}
+// inline hooks of libEGL itself: they have their own trampolines (the import table "original" is the hooked function)
+std::atomic<void*> gSwapInlineOrig{nullptr}, gSwapDamageKhrInlineOrig{nullptr}, gSwapDamageExtInlineOrig{nullptr};
+unsigned eglSwapBuffersInlineDetour(void* display, void* surface) {
+    SwapScope scope;
+    auto original = reinterpret_cast<SwapFn>(gSwapInlineOrig.load(std::memory_order_acquire));
+    return original ? original(display, surface) : 0;
+}
+unsigned eglSwapBuffersWithDamageKHRInlineDetour(void* display, void* surface, void* rects, int n) {
+    SwapScope scope;
+    auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageKhrInlineOrig.load(std::memory_order_acquire));
+    return original ? original(display, surface, rects, n) : 0;
+}
+unsigned eglSwapBuffersWithDamageEXTInlineDetour(void* display, void* surface, void* rects, int n) {
+    SwapScope scope;
+    auto original = reinterpret_cast<SwapDamageFn>(gSwapDamageExtInlineOrig.load(std::memory_order_acquire));
     return original ? original(display, surface, rects, n) : 0;
 }
 
@@ -1473,6 +1512,8 @@ struct SlotPatch {
 std::vector<SlotPatch> gPatches;
 void* gInlineTarget = nullptr;
 void* gSwapInlineTarget = nullptr;
+void* gSwapDamageKhrInlineTarget = nullptr;
+void* gSwapDamageExtInlineTarget = nullptr;
 
 int protectionAt(std::uintptr_t address) {
     std::FILE* f = std::fopen("/proc/self/maps", "r");
@@ -1655,20 +1696,36 @@ bool installGlHooks() {
             }
         }
     }
-    bool swapInline = false;
-    if (!swapViaGot) {
+    // Always hook libEGL's swap functions too, not only when the import table patch failed: some launchers load the mod after
+    // the game already resolved its swap pointers, and the game may present from Java (GLSurfaceView) where no import of
+    // libminecraftpe.so is involved. Without a swap signal the shadow map was never cleared and piled up old occluders.
+    bool swapInline = false, damageKhrInline = false, damageExtInline = false;
+    {
         void* swap = ::dlsym(RTLD_DEFAULT, "eglSwapBuffers");
-        if (swap) {
-            void* original = nullptr;
-            if (pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersDetour), &original) == 0 && original) {
-                gSwapOrig.store(original);
-                gSwapInlineTarget = swap;
-                swapInline = true;
-            }
+        void* original = nullptr;
+        if (swap && pl::memory::hook(swap, reinterpret_cast<void*>(&eglSwapBuffersInlineDetour), &original) == 0 && original) {
+            gSwapInlineOrig.store(original);
+            gSwapInlineTarget = swap;
+            swapInline = true;
         }
+        void* khr = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageKHR");
+        original = nullptr;
+        if (khr && khr != swap && pl::memory::hook(khr, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRInlineDetour), &original) == 0 && original) {
+            gSwapDamageKhrInlineOrig.store(original);
+            gSwapDamageKhrInlineTarget = khr;
+            damageKhrInline = true;
+        }
+        void* ext = ::dlsym(RTLD_DEFAULT, "eglSwapBuffersWithDamageEXT");
+        original = nullptr;
+        if (ext && ext != swap && ext != khr && pl::memory::hook(ext, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTInlineDetour), &original) == 0 && original) {
+            gSwapDamageExtInlineOrig.store(original);
+            gSwapDamageExtInlineTarget = ext;
+            damageExtInline = true;
+        }
+        logf("install: inline swap=%d damageKHR=%d damageEXT=%d (libEGL eglSwapBuffers=%p)", swapInline ? 1 : 0, damageKhrInline ? 1 : 0, damageExtInline ? 1 : 0, swap);
     }
 
-    if (!swapViaGot && !swapInline) {
+    if (!swapViaGot && !swapInline && !damageKhrInline && !damageExtInline) {
         return false;
     }
     if (gotSlots == 0 && !eglViaGot && !eglInline) {
@@ -1689,8 +1746,16 @@ void removeGlHooks() {
         gInlineTarget = nullptr;
     }
     if (gSwapInlineTarget) {
-        (void)pl::memory::unhook(gSwapInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersDetour));
+        (void)pl::memory::unhook(gSwapInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersInlineDetour));
         gSwapInlineTarget = nullptr;
+    }
+    if (gSwapDamageKhrInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageKhrInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageKHRInlineDetour));
+        gSwapDamageKhrInlineTarget = nullptr;
+    }
+    if (gSwapDamageExtInlineTarget) {
+        (void)pl::memory::unhook(gSwapDamageExtInlineTarget, reinterpret_cast<void*>(&eglSwapBuffersWithDamageEXTInlineDetour));
+        gSwapDamageExtInlineTarget = nullptr;
     }
 }
 
