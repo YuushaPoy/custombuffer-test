@@ -19,7 +19,7 @@ int bound[32];
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
 int sceneTexSamples=0; bool fboComplete=true; int progUnit[16][2]; // [prog][kind]
-int drawSeenUnit3=-1; int errorOnce=0;
+int drawSeenUnit3=-1, drawSeenUnit7=-1; int errorOnce=0; float vpM[16]; float lastVP[16]; int vpUploads=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
   switch(p){case 0x8B8D:*v=curProgram;break;case 0x84E0:*v=0x84C0+active;break;case 0x8069:*v=bound[active];break;
@@ -45,17 +45,20 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==8){ if(!strcmp(n,"ShadowTransparentPass")) return 510; if(!strcmp(n,"ShadowRes")) return 502; return -1; }   // transparent caster
   if(p==10){ if(!strcmp(n,"ShadowPass")) return 530; if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"ShadowCull")) return 531; if(!strcmp(n,"GameTimeOfDay")) return 532; if(!strcmp(n,"u_model")) return 533; return -1; }   // terrain caster with culling
   if(p==11){ if(!strcmp(n,"ShadowPass")) return 540; if(!strcmp(n,"s_ShadowMap")) return 501; return -1; }   // Minecraft native program: ShadowPass + s_ShadowMap, no ShadowRes
+  if(p==15){ if(!strcmp(n,"PrevViewProj")) return 550; if(!strcmp(n,"u_viewProj")) return 551; if(!strcmp(n,"s_PrevSceneDepthBuffer")) return 552; return -1; }   // prev depth + PrevViewProj receiver
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
 float settingsX=0.0f, settingsY=0.0f;
 float modelM[16]; float timeOfDay=0.0f; float cullZ=1.0f;
 void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==533){ for(int i=0;i<16;i++) v[i]=modelM[i]; return; }
+  if(loc==551){ for(int i=0;i<16;i++) v[i]=vpM[i]; return; }
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
-void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
+void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
 void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
@@ -83,7 +86,7 @@ int main(){
   r.GetTexLevelParameteriv=fake::GetTexLevelParameteriv; r.GetRenderbufferParameteriv=fake::GetRenderbufferParameteriv; r.BindRenderbuffer=fake::BindRenderbuffer;
   r.GetFramebufferAttachmentParameteriv=fake::GetFramebufferAttachmentParameteriv; r.UseProgram=fake::UseProgram; r.LinkProgram=fake::LinkProgram; r.DeleteProgram=fake::DeleteProgram;
   r.DeleteFramebuffers=fake::DeleteFramebuffers; r.DeleteRenderbuffers=fake::DeleteRenderbuffers;
-  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv; r.Scissor=fake::Scissor; r.DepthRangef=fake::DepthRangef;
+  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.UniformMatrix4fv=fake::UniformMatrix4fv; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv; r.Scissor=fake::Scissor; r.DepthRangef=fake::DepthRangef;
   gGetCurrentContext=[]()->void*{return fakeCtx;}; gActive=true;
   fake::drawFbo=2; fake::readFbo=2; fake::active=0;
   for(int i=0;i<32;i++)fake::bound[i]=0;
@@ -327,6 +330,27 @@ int main(){
     CHECK(fake::calls["BlitFramebuffer"]==1 && fake::drawSeenUnit3==seen[2]);   // new frame: the transparent pass copies again, into its own texture
     CHECK(fake::bound[3]==77 && fake::active==0);
   }
+
+  // previous frame's depth + PrevViewProj
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=2; fake::readFbo=2; fake::readBuffer=0x8CE0; gGetCurrentSurface=nullptr; fake::active=0;
+    fake::bound[7]=66;
+    for(int i=0;i<16;i++){ fake::vpM[i]=0.0f; fake::lastVP[i]=-1.0f; }
+    auto frameEnd2=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
+    frameEnd2();
+    fake::vpM[0]=1.0f; useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::drawSeenUnit7!=66 && fake::drawSeenUnit7>=100 && fake::bound[7]==66);   // no previous depth yet: 1x1 fallback, game binding restored
+    CHECK(fake::lastVP[0]==1.0f);                                          // first frame: PrevViewProj = current matrix
+    frameEnd2(); fake::vpM[0]=2.0f;
+    state().slot[kDepth][0].own.tex=555; state().slot[kDepth][0].own.valid=true; state().prevSlot[kDepth]=0;   // the fake GL cannot copy depth: pretend a transparent pass did last frame
+    fake::calls.clear(); fake::vpUploads=0;
+    useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::lastVP[0]==1.0f && fake::vpUploads==1);                    // PrevViewProj = last frame's u_viewProj
+    CHECK(fake::drawSeenUnit7==555 && fake::bound[7]==66);                 // last frame's depth copy bound to the prev depth sampler, game binding restored
+    drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::calls["GetUniformfv"]==1 && fake::vpUploads==2);           // the camera matrix is read once per frame, the uniform is set per draw
+    frameEnd2(); useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::lastVP[0]==2.0f);
+    std::printf("prev depth / PrevViewProj checks done\n"); }
 
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();

@@ -8,6 +8,8 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_SceneDepthBuffer`: copy of the depth buffer drawn so far (raw depth in `.r`, 0 to 1)
 - `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor`: shadow maps, including coloured shadows from glass and water
 - `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
+- `s_PrevSceneDepthBuffer`: last frame's `s_SceneDepthBuffer` copy (same rules as `s_PrevScreenBuffer`; something must declare `s_SceneDepthBuffer` for it to be filled)
+- `PrevViewProj` (`mat4`): last frame's `u_viewProj`, set by the mod right before each draw of a program that declares it (for reprojecting the previous-frame buffers)
 - Every buffer is only copied or drawn when a shader actually uses it
 
 ## Requirements
@@ -41,6 +43,19 @@ float depth = texture2D(s_SceneDepthBuffer, duv).r;
 - Keep the depth sampler on **Point** filtering.
 - Without the mod, the colour sampler is white and the depth sampler reads 1.0.
 - When there is no copy for a draw (a world closing, a thumbnail render), the mod binds a 1x1 white texture. `textureSize(s_ScreenBuffer, 0).x < 8` tells a material to skip its effect.
+
+## Previous frame (history)
+
+```glsl
+SAMPLER2D_AUTOREG(s_PrevScreenBuffer);
+SAMPLER2D_AUTOREG(s_PrevSceneDepthBuffer);
+uniform mat4 PrevViewProj;
+```
+
+- The previous-frame buffers are the last copies taken during the previous frame (normally the transparent pass, which sees the whole scene). They stay valid for every pass that draws **before** the pass that takes the new copy; a pass that draws after it reads the current frame's data instead.
+- Both need a pass that declares `s_ScreenBuffer` / `s_SceneDepthBuffer`, otherwise nothing is ever copied and the 1x1 white fallback is bound.
+- `PrevViewProj` equals the current matrix on the first frame. Positions are camera relative, so a reprojection also has to add the camera movement between the two frames to the position first.
+- Reading the matrix needs the program to have `u_viewProj`; programs without it never get `PrevViewProj`.
 
 ## Shadows
 

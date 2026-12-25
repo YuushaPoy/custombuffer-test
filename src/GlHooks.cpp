@@ -129,6 +129,7 @@ struct Gl {
     void (*RenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
     void (*ReadBuffer)(GLenum);
     void (*Uniform4f)(GLint, float, float, float, float);
+    void (*UniformMatrix4fv)(GLint, GLsizei, GLboolean, const float*);   // optional: only needed for PrevViewProj
     void (*Viewport)(GLint, GLint, GLsizei, GLsizei);
     void (*Clear)(GLbitfield);
     void (*ClearDepthf)(float);
@@ -252,6 +253,9 @@ struct Units {
     GLint allSampler = -1;      // texture unit of s_ShadowAll, -1 if the program has none
     GLint colorSampler = -1;    // texture unit of s_ShadowColor, -1 if the program has none
     GLint prevSampler = -1;     // texture unit of s_PrevScreenBuffer (last frame's ScreenBuffer), -1 if the program has none
+    GLint prevDepthSampler = -1;   // texture unit of s_PrevSceneDepthBuffer (last frame's SceneDepthBuffer), -1 if the program has none
+    GLint prevVPLoc = -1;       // location of the "PrevViewProj" mat4 (last frame's u_viewProj, filled by the mod), -1 if absent
+    GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
     // chunk culling (see cullsOutsideMap): locations of u_model / ShadowCull / GameTimeOfDay, -1 if the program has none
     GLint modelLoc = -1, cullLoc = -1, timeLoc = -1;
     struct Cull {               // refreshed once per frame per program
@@ -317,8 +321,11 @@ struct State {
     std::unordered_map<GLuint, Units> unitsOf;
     CopySlot slot[kKinds][kSlots];
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
-    int lastCaptureSlot = -1;              // screen slot captured last this frame
-    int prevScreenSlot = -1;               // screen slot that holds the last capture of the previous frame
+    int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
+    int prevSlot[kKinds] = {-1, -1};          // slot that holds the last capture of the previous frame, per kind
+    float curVP[16] = {}, prevVP[16] = {};    // u_viewProj of this / the previous frame
+    bool haveCurVP = false, havePrevVP = false;
+    unsigned vpFrame = 0xFFFFFFFFu;
     Shadow sh;
     GLuint fallback[kKinds] = {0, 0};
     GLuint lastProgram = 0;
@@ -659,8 +666,8 @@ struct Bind {
     GLint current = 0;
     int shadowUnit = -1;
     GLint prevShadow = 0;
-    int allUnit = -1, colorUnit = -1, prevScreenUnit = -1;
-    GLint prevAll = 0, prevColor = 0, prevPrevScreen = 0;
+    int allUnit = -1, colorUnit = -1, prevScreenUnit = -1, prevDepthUnit = -1;
+    GLint prevAll = 0, prevColor = 0, prevPrevScreen = 0, prevPrevDepth = 0;
     GLint program = 0;
 };
 
@@ -723,6 +730,13 @@ const Units* unitsFor(State& st, GLuint program) {
         u.allSampler = samplerUnit("s_ShadowAll");
         u.colorSampler = samplerUnit("s_ShadowColor");
         u.prevSampler = samplerUnit("s_PrevScreenBuffer");
+        u.prevDepthSampler = samplerUnit("s_PrevSceneDepthBuffer");
+        u.prevVPLoc = real.GetUniformLocation(program, "PrevViewProj");
+        if (u.prevVPLoc < 0) u.prevVPLoc = real.GetUniformLocation(program, "PrevViewProj[0]");
+        u.curVPLoc = real.GetUniformLocation(program, "u_viewProj");
+        if (u.curVPLoc < 0) u.curVPLoc = real.GetUniformLocation(program, "u_viewProj[0]");
+        if (u.curVPLoc < 0) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
+        if (u.prevVPLoc >= 0) logf("PrevViewProj program=%u loc=%d u_viewProj loc=%d", program, u.prevVPLoc, u.curVPLoc);
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -740,7 +754,7 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0) return bind;
 
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -767,7 +781,7 @@ Bind bindBuffers(State& st, GLint program) {
                 sl.kindDraws = 0;
                 ++sl.copiesThisFrame;
                 capture(st, static_cast<Kind>(k));
-                if (k == kScreen) st.lastCaptureSlot = si;
+                st.lastCaptureSlot[k] = si;
             } else {
                 ++sl.kindDraws;
             }
@@ -817,14 +831,25 @@ Bind bindBuffers(State& st, GLint program) {
     bindExtra(customShadow ? units->colorSampler : -1, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
     // the ScreenBuffer texture still holds last frame's copy until this frame's first capture overwrites it
     static const Own none{};
-    const Own& scr = st.prevScreenSlot >= 0 ? st.slot[kScreen][st.prevScreenSlot].own : none;
+    const Own& scr = st.prevSlot[kScreen] >= 0 ? st.slot[kScreen][st.prevSlot[kScreen]].own : none;
     const bool prevOk = !scr.failed && scr.valid && scr.tex;
     bindExtra(units->prevSampler, prevOk ? scr.tex : 0, bind.prevScreenUnit, bind.prevPrevScreen);
+    const Own& dep = st.prevSlot[kDepth] >= 0 ? st.slot[kDepth][st.prevSlot[kDepth]].own : none;
+    const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
+    bindExtra(units->prevDepthSampler, prevDepthOk ? dep.tex : 0, bind.prevDepthUnit, bind.prevPrevDepth);
+    if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
+        if (st.vpFrame != st.frame) {
+            st.vpFrame = st.frame;
+            real.GetUniformfv(static_cast<GLuint>(program), units->curVPLoc, st.curVP);
+            st.haveCurVP = true;
+        }
+        real.UniformMatrix4fv(units->prevVPLoc, 1, 0, st.havePrevVP ? st.prevVP : st.curVP);
+    }
     return bind;
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -834,6 +859,7 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
+    restoreUnit(bind.prevDepthUnit, bind.prevPrevDepth);
     restoreUnit(bind.prevScreenUnit, bind.prevPrevScreen);
     restoreUnit(bind.colorUnit, bind.prevColor);
     restoreUnit(bind.allUnit, bind.prevAll);
@@ -1211,7 +1237,9 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
-    st.lastCaptureSlot = st.prevScreenSlot = -1;
+    for (int k = 0; k < kKinds; ++k) st.lastCaptureSlot[k] = st.prevSlot[k] = -1;
+    st.haveCurVP = st.havePrevVP = false;
+    st.vpFrame = 0xFFFFFFFFu;
     for (int k = 0; k < kKinds; ++k) {
         for (int i = 0; i < kSlots; ++i) st.slot[k][i] = CopySlot{};
         st.curSlot[k] = 0;
@@ -1391,8 +1419,15 @@ void renderbufferStorageMultisampleDetour(GLenum target, GLsizei samples, GLenum
 }
 
 void endFrame(State& st) {
-    if (st.lastCaptureSlot >= 0) st.prevScreenSlot = st.lastCaptureSlot;
-    st.lastCaptureSlot = -1;
+    for (int k = 0; k < kKinds; ++k) {
+        if (st.lastCaptureSlot[k] >= 0) st.prevSlot[k] = st.lastCaptureSlot[k];
+        st.lastCaptureSlot[k] = -1;
+    }
+    if (st.haveCurVP) {
+        std::memcpy(st.prevVP, st.curVP, sizeof(st.prevVP));
+        st.havePrevVP = true;
+        st.haveCurVP = false;
+    }
     for (int k = 0; k < kKinds; ++k) {
         bool failed = false;
         for (int i = 0; i < kSlots; ++i) failed = failed || st.slot[k][i].own.failed;
@@ -1691,6 +1726,7 @@ bool installGlHooks() {
 #undef LOAD
     real.ProgramBinary = reinterpret_cast<decltype(real.ProgramBinary)>(::dlsym(gles, "glProgramBinary"));
     real.Scissor = reinterpret_cast<decltype(real.Scissor)>(::dlsym(gles, "glScissor"));
+    real.UniformMatrix4fv = reinterpret_cast<decltype(real.UniformMatrix4fv)>(::dlsym(gles, "glUniformMatrix4fv"));
     real.DepthRangef = reinterpret_cast<decltype(real.DepthRangef)>(::dlsym(gles, "glDepthRangef"));
     if (!complete) return false;
 
