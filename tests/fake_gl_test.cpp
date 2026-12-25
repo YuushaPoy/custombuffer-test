@@ -309,6 +309,25 @@ int main(){
     CHECK(fake::calls["GetUniformfv"]==52);
     std::printf("culling checks done\n"); }
 
+  // three passes (opaque / alpha test / transparent) interleave and all sample s_ScreenBuffer: each program keeps its own copy
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=2; fake::readFbo=2; fake::readBuffer=0x8CE0; gGetCurrentSurface=nullptr; fake::active=0;
+    fake::progUnit[12][0]=3; fake::progUnit[13][0]=3; fake::progUnit[14][0]=3;
+    unsigned f2=2; deleteFramebuffersDetour(1,&f2);
+    gFrame.fetch_add(1); syncFrame(state()); fake::calls.clear();
+    int seen[3]={0,0,0};
+    for(int i=0;i<30;i++){ for(int k=0;k<3;k++){ useProgramDetour(12+k); drawElementsDetour(4,6,0x1403,nullptr); seen[k]=fake::drawSeenUnit3; } }
+    const int blits=fake::calls["BlitFramebuffer"];
+    std::printf("3 interleaved passes: textures %d %d %d, blits=%d\n",seen[0],seen[1],seen[2],blits);
+    CHECK(seen[0]!=seen[1] && seen[1]!=seen[2] && seen[0]!=seen[2]);
+    CHECK(seen[0]>=100 && seen[1]>=100 && seen[2]>=100);
+    CHECK(blits==3*(int)kMaxCopiesPerFrame);
+    { State& st=state(); int si=slotFor(st,kScreen,14); CHECK(st.slot[kScreen][si].copiesThisFrame==kMaxCopiesPerFrame && st.slot[kScreen][si].own.valid); }
+    gFrame.fetch_add(1); syncFrame(state()); fake::calls.clear();
+    useProgramDetour(14); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::calls["BlitFramebuffer"]==1 && fake::drawSeenUnit3==seen[2]);   // new frame: the transparent pass copies again, into its own texture
+    CHECK(fake::bound[3]==77 && fake::active==0);
+  }
+
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();
     fake::curProgram=0; drawElementsDetour(4,6,0x1403,nullptr); CHECK(state().frame==before+2 && state().frame==gFrame.load()); }

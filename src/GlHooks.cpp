@@ -234,6 +234,15 @@ struct Own {
     bool valid = false;
     bool failed = false;
 };
+constexpr int kSlots = 8;   // one copy per program (pass) and kind; programs beyond that share the last slot
+struct CopySlot {
+    Own own;
+    GLint program = 0;
+    unsigned copyFrame = 0xFFFFFFFFu;
+    unsigned long long drawsAtCopy = 0, kindDraws = 0;
+    unsigned copiesThisFrame = 0;
+    std::chrono::steady_clock::time_point lastCopyAt{};
+};
 struct Units {
     GLint unit[kKinds] = {-1, -1};
     GLint shadowSampler = -1;   // texture unit of s_ShadowMap, -1 if the program has none
@@ -303,15 +312,13 @@ struct State {
     unsigned depthFoundLogs = 0;
     Track tr;
     Probe probe[kKinds];
-    unsigned copyFrame[kKinds] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    unsigned long long drawsAtCopy[kKinds] = {0, 0}, kindDraws[kKinds] = {0, 0};
-    unsigned copiesThisFrame[kKinds] = {0, 0};
     unsigned recaptures = 0;
-    GLint capProgram[kKinds] = {0, 0};
-    std::chrono::steady_clock::time_point lastCopyAt[kKinds] = {};
     unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
-    Own own[kKinds];
+    CopySlot slot[kKinds][kSlots];
+    int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
+    int lastCaptureSlot = -1;              // screen slot captured last this frame
+    int prevScreenSlot = -1;               // screen slot that holds the last capture of the previous frame
     Shadow sh;
     GLuint fallback[kKinds] = {0, 0};
     GLuint lastProgram = 0;
@@ -320,6 +327,20 @@ struct State {
 State& state() {
     static thread_local State s;
     return s;
+}
+
+Own& cur(State& st, Kind kind) { return st.slot[kind][st.curSlot[kind]].own; }
+
+int slotFor(State& st, Kind kind, GLint program) {
+    int freeSlot = -1;
+    for (int i = 0; i < kSlots; ++i) {
+        if (st.slot[kind][i].program == program) return i;
+        if (freeSlot < 0 && st.slot[kind][i].program == 0) freeSlot = i;
+    }
+    if (freeSlot < 0) return kSlots - 1;
+    st.slot[kind][freeSlot].program = program;
+    logf("SLOT kind=%d program=%d -> slot %d", static_cast<int>(kind), program, freeSlot);
+    return freeSlot;
 }
 
 constexpr int kScratchUnit = 15;
@@ -468,7 +489,7 @@ GLuint fallbackTexture(State& st, Kind kind) {
 }
 
 void skip(State& st, Kind kind) {
-    st.own[kind].valid = false;
+    cur(st, kind).valid = false;
     ++st.capSkip;
     if (st.skipLogs < 12) {
         ++st.skipLogs;
@@ -479,7 +500,7 @@ void skip(State& st, Kind kind) {
 
 void finishCapture(State& st, Kind kind, Saved& saved, GLuint sceneFbo, int vx, int vy, int vw, int vh, int w, int h, GLenum format,
                    int samples, bool known) {
-    Own& own = st.own[kind];
+    Own& own = cur(st, kind);
     if (real.GetError() != 0) known = false;
     if (vx < 0) { vw += vx; vx = 0; }
     if (vy < 0) { vh += vy; vy = 0; }
@@ -611,7 +632,7 @@ bool probeScene(State& st, Kind kind, GLuint fbo, void* surface) {
 }
 
 void capture(State& st, Kind kind) {
-    st.own[kind].valid = false;
+    cur(st, kind).valid = false;
     while (real.GetError() != 0) {}
 
     Saved saved{};
@@ -724,29 +745,31 @@ Bind bindBuffers(State& st, GLint program) {
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
         const GLint unit = units->unit[k];
-        Own& own = st.own[k];
         if (unit < 0) continue;
+        const int si = slotFor(st, static_cast<Kind>(k), program);
+        CopySlot& sl = st.slot[k][si];
+        Own& own = sl.own;
+        st.curSlot[k] = si;
         if (k == kDepth && st.frame % 120 == 0) logf("DEPTH bind: frame=%u program=%d samplerUnit=%d tex=%u valid=%d failed=%d", st.frame, program, unit, own.tex, own.valid ? 1 : 0, own.failed ? 1 : 0);
 
         if (!own.failed) {
-            const bool fresh = st.copyFrame[k] != st.frame;
-            if (fresh) st.copiesThisFrame[k] = 0;
-            const unsigned long long other = st.draws - st.drawsAtCopy[k] - 1 - st.kindDraws[k];
+            const bool fresh = sl.copyFrame != st.frame;
+            if (fresh) sl.copiesThisFrame = 0;
+            const unsigned long long other = st.draws - sl.drawsAtCopy - 1 - sl.kindDraws;
             const auto now = std::chrono::steady_clock::now();
-            const bool gapOk = now - st.lastCopyAt[k] >= std::chrono::milliseconds(kMinCopyGapMs);
-            const bool newPass = !fresh && st.capProgram[k] != program && st.copiesThisFrame[k] < kMaxCopiesPerFrame;   // another pass starts using the buffer
-            const bool changed = newPass || (!fresh && other > 0 && (st.copiesThisFrame[k] < kMaxCopiesPerFrame || gapOk));
+            const bool gapOk = now - sl.lastCopyAt >= std::chrono::milliseconds(kMinCopyGapMs);
+            const bool changed = !fresh && other > 0 && (sl.copiesThisFrame < kMaxCopiesPerFrame || gapOk);
             if (fresh || changed) {
                 if (changed) ++st.recaptures;
-                st.lastCopyAt[k] = now;
-                st.capProgram[k] = program;
-                st.copyFrame[k] = st.frame;
-                st.drawsAtCopy[k] = st.draws;
-                st.kindDraws[k] = 0;
-                ++st.copiesThisFrame[k];
+                sl.lastCopyAt = now;
+                sl.copyFrame = st.frame;
+                sl.drawsAtCopy = st.draws;
+                sl.kindDraws = 0;
+                ++sl.copiesThisFrame;
                 capture(st, static_cast<Kind>(k));
+                if (k == kScreen) st.lastCaptureSlot = si;
             } else {
-                ++st.kindDraws[k];
+                ++sl.kindDraws;
             }
         }
         const bool haveOwn = !own.failed && own.valid && own.tex;
@@ -793,7 +816,8 @@ Bind bindBuffers(State& st, GLint program) {
     bindExtra(customShadow ? units->allSampler : -1, allOk ? st.sh.allTex[rd] : (st.sh.readValid ? st.sh.tex[rd] : 0), bind.allUnit, bind.prevAll);
     bindExtra(customShadow ? units->colorSampler : -1, allOk ? st.sh.colorTex[rd] : 0, bind.colorUnit, bind.prevColor);
     // the ScreenBuffer texture still holds last frame's copy until this frame's first capture overwrites it
-    const Own& scr = st.own[kScreen];
+    static const Own none{};
+    const Own& scr = st.prevScreenSlot >= 0 ? st.slot[kScreen][st.prevScreenSlot].own : none;
     const bool prevOk = !scr.failed && scr.valid && scr.tex;
     bindExtra(units->prevSampler, prevOk ? scr.tex : 0, bind.prevScreenUnit, bind.prevPrevScreen);
     return bind;
@@ -1187,13 +1211,12 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
+    st.lastCaptureSlot = st.prevScreenSlot = -1;
     for (int k = 0; k < kKinds; ++k) {
-        st.own[k] = Own{};
+        for (int i = 0; i < kSlots; ++i) st.slot[k][i] = CopySlot{};
+        st.curSlot[k] = 0;
         st.fallback[k] = 0;
         st.probe[k] = Probe{};
-        st.copyFrame[k] = 0xFFFFFFFFu;
-        st.drawsAtCopy[k] = st.kindDraws[k] = 0;
-        st.copiesThisFrame[k] = 0;
         st.failedFrames[k] = st.retries[k] = 0;
     }
 }
@@ -1368,12 +1391,16 @@ void renderbufferStorageMultisampleDetour(GLenum target, GLsizei samples, GLenum
 }
 
 void endFrame(State& st) {
+    if (st.lastCaptureSlot >= 0) st.prevScreenSlot = st.lastCaptureSlot;
+    st.lastCaptureSlot = -1;
     for (int k = 0; k < kKinds; ++k) {
-        if (st.own[k].failed) {
+        bool failed = false;
+        for (int i = 0; i < kSlots; ++i) failed = failed || st.slot[k][i].own.failed;
+        if (failed) {
             if (++st.failedFrames[k] >= 300 && st.retries[k] < 20) {
                 ++st.retries[k];
                 st.failedFrames[k] = 0;
-                st.own[k].failed = false;
+                for (int i = 0; i < kSlots; ++i) st.slot[k][i].own.failed = false;
             }
         } else {
             st.failedFrames[k] = 0;

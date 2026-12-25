@@ -36,6 +36,8 @@ vec3 screen = texture2D(s_ScreenBuffer, uv).rgb;
 float depth = texture2D(s_SceneDepthBuffer, duv).r;
 ```
 
+- Every program (pass) that declares the sampler gets its own copy, taken at its first draw of the frame: opaque, alpha-tested and transparent terrain can all use `s_ScreenBuffer` / `s_SceneDepthBuffer` in the same frame without overwriting each other (up to 8 programs per buffer; further programs share the last copy).
+- A pass only sees what was drawn before it, so the opaque and alpha-test copies hold a partial scene; use the transparent pass (or `s_PrevScreenBuffer`) for effects that need the whole frame.
 - Keep the depth sampler on **Point** filtering.
 - Without the mod, the colour sampler is white and the depth sampler reads 1.0.
 - When there is no copy for a draw (a world closing, a thumbnail render), the mod binds a 1x1 white texture. `textureSize(s_ScreenBuffer, 0).x < 8` tells a material to skip its effect.
