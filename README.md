@@ -10,6 +10,7 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
 - `s_PrevSceneDepthBuffer`: last frame's `s_SceneDepthBuffer` copy (same rules as `s_PrevScreenBuffer`; something must declare `s_SceneDepthBuffer` for it to be filled)
 - `PrevViewProj` (`mat4`): last frame's `u_viewProj`, set by the mod right before each draw of a program that declares it (for reprojecting the previous-frame buffers)
+- `s_ExtraBuffer` (experimental, v1.3.0): a screen-sized RGBA8 render target next to the game's colour output (see "Extra render target")
 - Every buffer is only copied or drawn when a shader actually uses it
 
 ## Requirements
@@ -56,6 +57,17 @@ uniform mat4 PrevViewProj;
 - Both need a pass that declares `s_ScreenBuffer` / `s_SceneDepthBuffer`, otherwise nothing is ever copied and the 1x1 white fallback is bound.
 - `PrevViewProj` equals the current matrix on the first frame. Positions are camera relative, so a reprojection also has to add the camera movement between the two frames to the position first.
 - Reading the matrix needs the program to have `u_viewProj`; programs without it never get `PrevViewProj`.
+
+## Extra render target (experimental)
+
+Opt-in. A program takes part only if it has two fragment outputs (the mod asks GL for the program's outputs) or declares a marker uniform `ExtraTarget`. Everything else is untouched.
+
+- For a taking-part program the mod attaches its own RGBA8 texture, the size of the game's colour attachment 0, as `COLOR_ATTACHMENT1` of the game's current framebuffer. During the draw `glDrawBuffers` is `{ATT0, ATT1}` and blending of attachment 1 is off (`glDisablei`); afterwards both are put back.
+- The shader writes the second output (`gl_FragData[1]`). The texture is cleared to 0 once per frame.
+- Other programs read it with `SAMPLER2D_AUTOREG(s_ExtraBuffer)`. Before anything was drawn into it they get the 1x1 white fallback.
+- Switched off for good (one log line) when the framebuffer is multisampled, would be incomplete, the game uses attachment 1 itself, or draw buffers / `glClearBufferfv` are missing. Without `glDisablei`, translucent draws blend into the extra target (warning in the log).
+- Log lines start with `EXTRA`.
+- Not verified on a device yet.
 
 ## Shadows
 

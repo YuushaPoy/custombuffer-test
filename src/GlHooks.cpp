@@ -65,6 +65,8 @@ constexpr GLenum GL_POLYGON_OFFSET_FILL = 0x8037, GL_LESS = 0x0201;
 constexpr GLenum GL_BLEND = 0x0BE2, GL_COLOR_WRITEMASK = 0x0C23, GL_COLOR_CLEAR_VALUE = 0x0C22;
 constexpr GLenum GL_SCISSOR_BOX = 0x0C10, GL_DEPTH_RANGE = 0x0B70, GL_CULL_FACE = 0x0B44, GL_FRONT_FACE = 0x0B46, GL_CULL_FACE_MODE = 0x0B45;
 constexpr int kEglDraw = 0x3059;
+constexpr GLenum GL_COLOR_ATTACHMENT1 = 0x8CE1, GL_DRAW_BUFFER0 = 0x8825, GL_DRAW_BUFFER1 = 0x8826, GL_COLOR = 0x1800;
+constexpr GLenum GL_PROGRAM_OUTPUT = 0x92E4, GL_ACTIVE_RESOURCES = 0x92F5;
 // ---- shadow maps ----
 // Three maps, the same split Iris/OptiFine use for transparent shadows:
 //   s_ShadowMap    depth of OPAQUE casters only                       (Iris: shadowtex1)
@@ -143,6 +145,12 @@ struct Gl {
     void (*GetBooleanv)(GLenum, GLboolean*);
     void (*Scissor)(GLint, GLint, GLsizei, GLsizei);   // optional, loaded separately
     void (*DepthRangef)(float, float);                  // optional, loaded separately
+    // optional, only for the extra render target (EXTRA)
+    void (*ClearBufferfv)(GLenum, GLint, const float*);
+    void (*GetProgramInterfaceiv)(GLuint, GLenum, GLenum, GLint*);
+    void (*Enablei)(GLenum, GLuint);
+    void (*Disablei)(GLenum, GLuint);
+    GLboolean (*IsEnabledi)(GLenum, GLuint);
 };
 Gl real{};
 
@@ -256,6 +264,8 @@ struct Units {
     GLint prevDepthSampler = -1;   // texture unit of s_PrevSceneDepthBuffer (last frame's SceneDepthBuffer), -1 if the program has none
     GLint prevVPLoc = -1;       // location of the "PrevViewProj" mat4 (last frame's u_viewProj, filled by the mod), -1 if absent
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
+    GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
+    bool extraWrites = false;   // the program writes a second fragment output (or declares the ExtraTarget marker): draw it into the extra target
     // chunk culling (see cullsOutsideMap): locations of u_model / ShadowCull / GameTimeOfDay, -1 if the program has none
     GLint modelLoc = -1, cullLoc = -1, timeLoc = -1;
     struct Cull {               // refreshed once per frame per program
@@ -268,6 +278,14 @@ struct Units {
     // Minecraft's own renderer (Vibrant Visuals) also has a "ShadowPass" uniform and an "s_ShadowMap" sampler. Only programs that
     // opt into this mod's atlas contract by declaring ShadowRes (or ShadowCull) are cast or get the maps; native ones are left alone.
     bool customShadow() const { return shadowResLoc >= 0 || cullLoc >= 0; }
+};
+struct ExtraTarget {            // optional second colour attachment of the game's main framebuffer (opt-in per program)
+    Own own;
+    GLuint fbo = 0;             // game framebuffer the texture is attached to (as COLOR_ATTACHMENT1)
+    GLuint attachedTex = 0;     // texture currently attached to it
+    unsigned checkedFrame = 0xFFFFFFFFu;
+    unsigned clearedFrame = 0xFFFFFFFFu;
+    bool failed = false, blendWarned = false;
 };
 struct Shadow {
     GLuint tex[2] = {0, 0};
@@ -320,6 +338,7 @@ struct State {
     unsigned failedFrames[kKinds] = {}, retries[kKinds] = {};
     std::unordered_map<GLuint, Units> unitsOf;
     CopySlot slot[kKinds][kSlots];
+    ExtraTarget extra;
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
     int prevSlot[kKinds] = {-1, -1};          // slot that holds the last capture of the previous frame, per kind
@@ -669,6 +688,11 @@ struct Bind {
     int allUnit = -1, colorUnit = -1, prevScreenUnit = -1, prevDepthUnit = -1;
     GLint prevAll = 0, prevColor = 0, prevPrevScreen = 0, prevPrevDepth = 0;
     GLint program = 0;
+    GLuint extraFbo = 0;         // framebuffer whose draw buffers were widened to {0, 1} for this draw
+    GLint extraBufs[2] = {0, 0}; // the draw buffers to put back
+    bool extraBlend = false;     // blending of attachment 1 was switched off for this draw
+    int extraUnit = -1;
+    GLint prevExtra = 0;
 };
 
 GLint lookupUnit(GLuint program, Kind kind) {
@@ -731,6 +755,14 @@ const Units* unitsFor(State& st, GLuint program) {
         u.colorSampler = samplerUnit("s_ShadowColor");
         u.prevSampler = samplerUnit("s_PrevScreenBuffer");
         u.prevDepthSampler = samplerUnit("s_PrevSceneDepthBuffer");
+        u.extraSampler = samplerUnit("s_ExtraBuffer");
+        {
+            GLint outputs = 0;
+            if (real.GetProgramInterfaceiv) real.GetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &outputs);
+            const bool marker = real.GetUniformLocation(program, "ExtraTarget") >= 0;
+            u.extraWrites = outputs >= 2 || marker;
+            if (u.extraWrites) logf("EXTRA program=%u outputs=%d marker=%d", program, outputs, marker ? 1 : 0);
+        }
         u.prevVPLoc = real.GetUniformLocation(program, "PrevViewProj");
         if (u.prevVPLoc < 0) u.prevVPLoc = real.GetUniformLocation(program, "PrevViewProj[0]");
         u.curVPLoc = real.GetUniformLocation(program, "u_viewProj");
@@ -749,12 +781,107 @@ const Units* unitsFor(State& st, GLuint program) {
     return st.lastUnits;
 }
 
+// Opt-in second render target: attaches a screen-sized RGBA8 texture to the game's main framebuffer as COLOR_ATTACHMENT1 and widens the
+// draw buffers to {0, 1} around draws of programs that write a second fragment output. Anything unexpected switches the feature off.
+bool setupExtra(State& st, Bind& bind) {
+    ExtraTarget& ex = st.extra;
+    if (ex.failed) return false;
+    auto fail = [&](const char* why) {
+        ex.failed = true;
+        logf("EXTRA disabled: %s", why);
+        return false;
+    };
+    if (!real.DrawBuffers || !real.ClearBufferfv) return fail("glDrawBuffers / glClearBufferfv missing");
+    GLint fbo = 0;
+    real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    if (fbo == 0 || static_cast<GLuint>(fbo) == ex.own.fbo) return false;
+
+    GLint type1 = 0, name1 = 0;
+    real.GetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type1);
+    if (type1 != 0) {
+        real.GetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name1);
+        if (!(type1 == static_cast<GLint>(GL_TEXTURE) && static_cast<GLuint>(name1) == ex.attachedTex)) return false;   // the game uses attachment 1 itself
+    }
+
+    bool attach = static_cast<GLuint>(fbo) != ex.fbo || type1 == 0;
+    if (type1 != 0 && ex.attachedTex != ex.own.tex) attach = true;
+    if (attach || ex.checkedFrame == 0xFFFFFFFFu || st.frame - ex.checkedFrame >= kRevalidateFrames) {
+        Saved saved{};
+        save(saved);
+        Attach a;
+        int w = 0, h = 0, samples = 0;
+        GLenum fmt = 0;
+        const bool ok = currentAttachment(GL_COLOR_ATTACHMENT0, a) && queryAttachment(a, w, h, fmt, samples);
+        bool made = false;
+        if (ok && samples == 0) {
+            const bool had = ex.own.tex && ex.own.width == w && ex.own.height == h;
+            made = ensureTexture(ex.own, kScreen, w, h, GL_RGBA8);
+            if (made && !had) attach = true;
+        }
+        restore(saved);
+        if (!ok) return false;
+        if (samples > 0) return fail("the main framebuffer is multisampled");
+        if (!made) return fail("could not create the extra texture");
+        ex.checkedFrame = st.frame;
+    }
+    if (attach) {
+        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, ex.own.tex, 0);
+        const GLenum status = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
+            logf("EXTRA status=0x%x with the extra attachment", status);
+            return fail("the framebuffer is incomplete with the extra attachment");
+        }
+        ex.fbo = static_cast<GLuint>(fbo);
+        ex.attachedTex = ex.own.tex;
+        ex.own.valid = true;
+        logf("EXTRA attached: fbo=%d tex=%u size=%dx%d", fbo, ex.own.tex, ex.own.width, ex.own.height);
+    }
+
+    if (ex.clearedFrame != st.frame) {
+        ex.clearedFrame = st.frame;
+        Saved saved{};
+        save(saved);
+        GLboolean mask[4] = {1, 1, 1, 1};
+        real.GetBooleanv(GL_COLOR_WRITEMASK, mask);
+        real.Disable(GL_SCISSOR_TEST);
+        real.Disable(GL_RASTERIZER_DISCARD);
+        real.ColorMask(1, 1, 1, 1);
+        real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, ex.own.fbo);
+        const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        real.ClearBufferfv(GL_COLOR, 0, zero);
+        real.ColorMask(mask[0], mask[1], mask[2], mask[3]);
+        restore(saved);
+    }
+
+    GLint b0 = 0, b1 = 0;
+    real.GetIntegerv(GL_DRAW_BUFFER0, &b0);
+    real.GetIntegerv(GL_DRAW_BUFFER1, &b1);
+    const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    real.DrawBuffers(2, both);
+    bind.extraFbo = static_cast<GLuint>(fbo);
+    bind.extraBufs[0] = b0;
+    bind.extraBufs[1] = b1;
+    if (real.IsEnabledi && real.Disablei && real.Enablei) {
+        if (real.IsEnabledi(GL_BLEND, 1)) {
+            real.Disablei(GL_BLEND, 1);
+            bind.extraBlend = true;
+        }
+    } else if (!ex.blendWarned) {
+        ex.blendWarned = true;
+        logf("EXTRA warning: per-attachment blend control is missing; translucent draws will blend into the extra target");
+    }
+    return true;
+}
+
 Bind bindBuffers(State& st, GLint program) {
     Bind bind;
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && !units->extraWrites) return bind;
+
+    if (units->extraWrites) setupExtra(st, bind);
 
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -837,6 +964,7 @@ Bind bindBuffers(State& st, GLint program) {
     const Own& dep = st.prevSlot[kDepth] >= 0 ? st.slot[kDepth][st.prevSlot[kDepth]].own : none;
     const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
     bindExtra(units->prevDepthSampler, prevDepthOk ? dep.tex : 0, bind.prevDepthUnit, bind.prevPrevDepth);
+    if (!units->extraWrites) bindExtra(units->extraSampler, (!st.extra.failed && st.extra.own.valid) ? st.extra.own.tex : 0, bind.extraUnit, bind.prevExtra);
     if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
         if (st.vpFrame != st.frame) {
             st.vpFrame = st.frame;
@@ -849,7 +977,7 @@ Bind bindBuffers(State& st, GLint program) {
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && !bind.extraFbo) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -859,6 +987,7 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
+    restoreUnit(bind.extraUnit, bind.prevExtra);
     restoreUnit(bind.prevDepthUnit, bind.prevPrevDepth);
     restoreUnit(bind.prevScreenUnit, bind.prevPrevScreen);
     restoreUnit(bind.colorUnit, bind.prevColor);
@@ -873,6 +1002,15 @@ void unbindBuffers(const Bind& bind) {
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bind.prevTexture[k]));
     }
     if (current != bind.prevActive) real.ActiveTexture(GL_TEXTURE0 + bind.prevActive);
+    if (bind.extraFbo) {
+        GLint fbo = 0;
+        real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+        if (static_cast<GLuint>(fbo) == bind.extraFbo) {
+            const GLenum back[2] = {static_cast<GLenum>(bind.extraBufs[0]), static_cast<GLenum>(bind.extraBufs[1])};
+            real.DrawBuffers(bind.extraBufs[1] == 0 || bind.extraBufs[1] == static_cast<GLint>(GL_NONE) ? 1 : 2, back);
+            if (bind.extraBlend && real.Enablei) real.Enablei(GL_BLEND, 1);
+        }
+    }
 }
 
 
@@ -1727,6 +1865,14 @@ bool installGlHooks() {
     real.ProgramBinary = reinterpret_cast<decltype(real.ProgramBinary)>(::dlsym(gles, "glProgramBinary"));
     real.Scissor = reinterpret_cast<decltype(real.Scissor)>(::dlsym(gles, "glScissor"));
     real.UniformMatrix4fv = reinterpret_cast<decltype(real.UniformMatrix4fv)>(::dlsym(gles, "glUniformMatrix4fv"));
+    real.ClearBufferfv = reinterpret_cast<decltype(real.ClearBufferfv)>(::dlsym(gles, "glClearBufferfv"));
+    real.GetProgramInterfaceiv = reinterpret_cast<decltype(real.GetProgramInterfaceiv)>(::dlsym(gles, "glGetProgramInterfaceiv"));
+    real.Enablei = reinterpret_cast<decltype(real.Enablei)>(::dlsym(gles, "glEnablei"));
+    real.Disablei = reinterpret_cast<decltype(real.Disablei)>(::dlsym(gles, "glDisablei"));
+    real.IsEnabledi = reinterpret_cast<decltype(real.IsEnabledi)>(::dlsym(gles, "glIsEnabledi"));
+    if (!real.Enablei) real.Enablei = reinterpret_cast<decltype(real.Enablei)>(::dlsym(gles, "glEnableiEXT"));
+    if (!real.Disablei) real.Disablei = reinterpret_cast<decltype(real.Disablei)>(::dlsym(gles, "glDisableiEXT"));
+    if (!real.IsEnabledi) real.IsEnabledi = reinterpret_cast<decltype(real.IsEnabledi)>(::dlsym(gles, "glIsEnablediEXT"));
     real.DepthRangef = reinterpret_cast<decltype(real.DepthRangef)>(::dlsym(gles, "glDepthRangef"));
     if (!complete) return false;
 
