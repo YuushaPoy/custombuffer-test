@@ -431,6 +431,15 @@ int main(){
     const int blitsAfter=fake::calls["BlitFramebuffer"];
     useProgramDetour(19); drawElementsDetour(4,6,0x1403,nullptr);          // only once per frame
     CHECK(fake::calls["BlitFramebuffer"]==blitsAfter);
+    // a depth clear in the middle of the frame (before the hand): the capture happens right before it, and not again after the last world draw
+    nextFrame2(); fake::calls.clear(); const unsigned lcBefore=st.lateCaptures;
+    clearDetour(0x100);                                                     // frame start clear: no world draw yet, nothing happens
+    CHECK(st.lateCaptures==lcBefore);
+    for(int i=0;i<3;i++){ useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr); }
+    clearDetour(0x100);                                                     // mid-frame depth clear
+    CHECK(st.lateCaptures==lcBefore+1 && st.lateDone);
+    useProgramDetour(19); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(st.lateCaptures==lcBefore+1);
     std::printf("late capture checks done (lateCaptures=%u)\n",st.lateCaptures);
   }
 

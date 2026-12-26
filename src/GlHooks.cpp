@@ -161,7 +161,7 @@ enum Slot {
     kDrawElements, kDrawArrays, kDrawElementsInstanced, kDrawArraysInstanced,
     kUseProgram, kActiveTexture, kBindTexture, kLinkProgram, kDeleteProgram, kProgramBinary,
     kDeleteFramebuffers, kDeleteRenderbuffers, kDeleteTextures, kFramebufferTexture2D, kFramebufferTextureLayer,
-    kFramebufferRenderbuffer, kTexStorage2D, kTexImage2D, kRenderbufferStorage, kRenderbufferStorageMultisample,
+    kFramebufferRenderbuffer, kTexStorage2D, kTexImage2D, kRenderbufferStorage, kRenderbufferStorageMultisample, kClear,
     kSlotCount
 };
 std::atomic<void*> gOrig[kSlotCount];
@@ -1498,9 +1498,9 @@ bool isWorldUnits(const Units& u) {
     return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0;
 }
 
-void lateCapture(State& st) {
+void lateCapture(State& st, bool atClear) {
     const unsigned target = std::min(st.worldPrev[0], st.worldPrev[1]);
-    if (target == 0 || st.worldDraws < target) return;
+    if (target == 0 || st.worldDraws == 0 || st.worldDraws < (atClear ? (target + 1) / 2 : target)) return;
     bool want[kKinds];
     bool any = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -1513,7 +1513,7 @@ void lateCapture(State& st) {
     st.lateDone = true;
     if (fbo != 0) return;
     ++st.lateCaptures;
-    if (st.lateCaptures <= 6 || st.lateCaptures % 600 == 0) logf("LATE capture #%u: frame=%u worldDraws=%u target=%u screen=%d depth=%d", st.lateCaptures, st.frame, st.worldDraws, target, want[kScreen] ? 1 : 0, want[kDepth] ? 1 : 0);
+    if (st.lateCaptures <= 6 || st.lateCaptures % 600 == 0) logf("LATE capture #%u (%s): frame=%u worldDraws=%u target=%u screen=%d depth=%d", st.lateCaptures, atClear ? "before depth clear" : "after last world draw", st.frame, st.worldDraws, target, want[kScreen] ? 1 : 0, want[kDepth] ? 1 : 0);
     for (int k = 0; k < kKinds; ++k) {
         if (!want[k]) continue;
         const int si = slotFor(st, static_cast<Kind>(k), -1);
@@ -1537,7 +1537,7 @@ Bind onDraw() {
     if (program > 0) {
         const bool world = isWorldUnits(*unitsFor(st, static_cast<GLuint>(program)));
         if (world) ++st.worldDraws;
-        else if (st.lastWorld && !st.lateDone) lateCapture(st);
+        else if (st.lastWorld && !st.lateDone) lateCapture(st, false);
         st.lastWorld = world;
     }
     Bind bind = bindBuffers(st, program);
@@ -1570,6 +1570,19 @@ void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei 
     unbindBuffers(bind);
 }
 
+// The game may clear the depth buffer mid-frame (before the hand is drawn): take the late capture right before that, while the depth still holds the scene.
+void clearDetour(GLbitfield mask) {
+    if ((mask & GL_DEPTH_BUFFER_BIT) && gActive.load(std::memory_order_relaxed)) {
+        State& st = state();
+        if (hasContext(st)) {
+            syncFrame(st);
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 40) logf("CLEAR mask=0x%x frame=%u worldDraws=%u target=%u lateDone=%d", mask, st.frame, st.worldDraws, std::min(st.worldPrev[0], st.worldPrev[1]), st.lateDone ? 1 : 0);
+            if (!st.lateDone) lateCapture(st, true);
+        }
+    }
+    if (auto f = resolve(kClear, real.Clear)) f(mask);
+}
 void useProgramDetour(GLuint program) {
     state().tr.program = static_cast<GLint>(program);
     if (auto f = resolve(kUseProgram, real.UseProgram)) f(program);
@@ -1779,6 +1792,7 @@ const HookName kHooks[kSlotCount] = {
     {"glTexImage2D", reinterpret_cast<void*>(&texImage2DDetour)},
     {"glRenderbufferStorage", reinterpret_cast<void*>(&renderbufferStorageDetour)},
     {"glRenderbufferStorageMultisample", reinterpret_cast<void*>(&renderbufferStorageMultisampleDetour)},
+    {"glClear", reinterpret_cast<void*>(&clearDetour)},
 };
 
 using EglGetProcAddressFn = void* (*)(const char*);
