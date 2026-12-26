@@ -147,6 +147,8 @@ struct Gl {
     void (*DepthRangef)(float, float);                  // optional, loaded separately
     // optional, only for the extra render target (EXTRA)
     void (*ClearBufferfv)(GLenum, GLint, const float*);
+    void (*GetProgramiv)(GLuint, GLenum, GLint*);                                   // optional, diagnostics only
+    void (*GetActiveUniform)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
     void (*GetProgramInterfaceiv)(GLuint, GLenum, GLenum, GLint*);
     void (*Enablei)(GLenum, GLuint);
     void (*Disablei)(GLenum, GLuint);
@@ -264,6 +266,7 @@ struct Units {
     GLint prevDepthSampler = -1;   // texture unit of s_PrevSceneDepthBuffer (last frame's SceneDepthBuffer), -1 if the program has none
     GLint prevVPLoc = -1;       // location of the "PrevViewProj" mat4 (last frame's u_viewProj, filled by the mod), -1 if absent
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
+    mutable int vpLogs = 0;             // diagnostics already written for PrevViewProj
     GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
     bool extraWrites = false;   // the program writes a second fragment output (or declares the ExtraTarget marker): draw it into the extra target
     // chunk culling (see cullsOutsideMap): locations of u_model / ShadowCull / GameTimeOfDay, -1 if the program has none
@@ -767,8 +770,25 @@ const Units* unitsFor(State& st, GLuint program) {
         if (u.prevVPLoc < 0) u.prevVPLoc = real.GetUniformLocation(program, "PrevViewProj[0]");
         u.curVPLoc = real.GetUniformLocation(program, "u_viewProj");
         if (u.curVPLoc < 0) u.curVPLoc = real.GetUniformLocation(program, "u_viewProj[0]");
+        if (u.prevVPLoc >= 0 && u.curVPLoc < 0 && real.GetProgramiv && real.GetActiveUniform) {
+            // diagnostics + fallback: look for any mat4 uniform that looks like the camera matrix
+            GLint count = 0, maxLen = 0;
+            real.GetProgramiv(program, 0x8B86, &count);
+            real.GetProgramiv(program, 0x8B87, &maxLen);
+            if (maxLen > 0 && maxLen < 128) {
+                char name[128];
+                for (GLint i = 0; i < count && i < 200; ++i) {
+                    GLsizei len = 0; GLint size = 0; GLenum type = 0;
+                    real.GetActiveUniform(program, static_cast<GLuint>(i), sizeof(name), &len, &size, &type, name);
+                    if (type != 0x8B5C) continue;
+                    logf("PrevViewProj program=%u: mat4 uniform '%s' (size %d)", program, name, size);
+                    const bool vp = std::strstr(name, "iewProj") != nullptr && std::strstr(name, "revViewProj") == nullptr && std::strstr(name, "odel") == nullptr;
+                    if (vp && u.curVPLoc < 0) u.curVPLoc = real.GetUniformLocation(program, name);
+                }
+            }
+        }
+        logf("PrevViewProj program=%u prev loc=%d u_viewProj loc=%d", program, u.prevVPLoc, u.curVPLoc);
         if (u.curVPLoc < 0) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
-        if (u.prevVPLoc >= 0) logf("PrevViewProj program=%u loc=%d u_viewProj loc=%d", program, u.prevVPLoc, u.curVPLoc);
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -972,6 +992,11 @@ Bind bindBuffers(State& st, GLint program) {
             st.haveCurVP = true;
         }
         real.UniformMatrix4fv(units->prevVPLoc, 1, 0, st.havePrevVP ? st.prevVP : st.curVP);
+        if (units->vpLogs < 3) {
+            ++units->vpLogs;
+            const float* m = st.havePrevVP ? st.prevVP : st.curVP;
+            logf("PrevViewProj set: program=%d frame=%u prev=%d m00=%.3f m11=%.3f m22=%.3f m23=%.3f m32=%.3f cur00=%.3f", program, st.frame, st.havePrevVP ? 1 : 0, m[0], m[5], m[10], m[11], m[14], st.curVP[0]);
+        }
     }
     return bind;
 }
@@ -1866,6 +1891,8 @@ bool installGlHooks() {
     real.Scissor = reinterpret_cast<decltype(real.Scissor)>(::dlsym(gles, "glScissor"));
     real.UniformMatrix4fv = reinterpret_cast<decltype(real.UniformMatrix4fv)>(::dlsym(gles, "glUniformMatrix4fv"));
     real.ClearBufferfv = reinterpret_cast<decltype(real.ClearBufferfv)>(::dlsym(gles, "glClearBufferfv"));
+    real.GetProgramiv = reinterpret_cast<decltype(real.GetProgramiv)>(::dlsym(gles, "glGetProgramiv"));
+    real.GetActiveUniform = reinterpret_cast<decltype(real.GetActiveUniform)>(::dlsym(gles, "glGetActiveUniform"));
     real.GetProgramInterfaceiv = reinterpret_cast<decltype(real.GetProgramInterfaceiv)>(::dlsym(gles, "glGetProgramInterfaceiv"));
     real.Enablei = reinterpret_cast<decltype(real.Enablei)>(::dlsym(gles, "glEnablei"));
     real.Disablei = reinterpret_cast<decltype(real.Disablei)>(::dlsym(gles, "glDisablei"));

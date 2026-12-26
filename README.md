@@ -56,7 +56,7 @@ uniform mat4 PrevViewProj;
 - The previous-frame buffers are the last copies taken during the previous frame (normally the transparent pass, which sees the whole scene). They stay valid for every pass that draws **before** the pass that takes the new copy; a pass that draws after it reads the current frame's data instead.
 - Both need a pass that declares `s_ScreenBuffer` / `s_SceneDepthBuffer`, otherwise nothing is ever copied and the 1x1 white fallback is bound.
 - `PrevViewProj` equals the current matrix on the first frame. Positions are camera relative, so a reprojection also has to add the camera movement between the two frames to the position first.
-- Reading the matrix needs the program to have `u_viewProj`; programs without it never get `PrevViewProj`.
+- Reading the matrix needs the program to have `u_viewProj`; programs without it never get `PrevViewProj`. The log (`CustomBuffers.log`) has `PrevViewProj program=... prev loc=... u_viewProj loc=...` for every program that declares it, the mat4 uniforms it found when `u_viewProj` is missing, and the first three matrices that were set (`PrevViewProj set: ...`).
 
 ## Extra render target (experimental)
 
