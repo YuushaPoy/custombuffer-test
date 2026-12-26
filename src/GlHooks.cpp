@@ -267,6 +267,8 @@ struct Units {
     GLint prevDepthSampler = -1;   // texture unit of s_PrevSceneDepthBuffer (last frame's SceneDepthBuffer), -1 if the program has none
     GLint prevVPLoc = -1;       // location of the "PrevViewProj" mat4 (last frame's u_viewProj, filled by the mod), -1 if absent
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
+    GLint dataPassLoc = -1;     // "DataPass" (vec4): the mod redraws the program into the data target with x = 1
+    GLint dataSampler = -1;     // texture unit of s_PrevDataBuffer, -1 if the program has none
     GLint projLoc = -1, viewLoc = -1;   // u_proj / u_view: used (proj * view) when the program has no u_viewProj
     mutable int vpLogs = 0;             // diagnostics already written for PrevViewProj
     GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
@@ -291,6 +293,15 @@ struct ExtraTarget {            // optional second colour attachment of the game
     unsigned checkedFrame = 0xFFFFFFFFu;
     unsigned clearedFrame = 0xFFFFFFFFu;
     bool failed = false, blendWarned = false;
+};
+struct DataTarget {             // own half resolution RGBA8 target the program is redrawn into (DataPass), double buffered
+    GLuint tex[2] = {0, 0}, fbo[2] = {0, 0}, depth = 0;
+    int w = 0, h = 0;
+    int write = 0;              // index written this frame; the other one is what s_PrevDataBuffer shows
+    bool created = false, failed = false, readValid = false;
+    unsigned clearedFrame = 0xFFFFFFFFu;
+    unsigned noWrite = 0;
+    unsigned casts = 0, logs = 0;
 };
 struct Shadow {
     GLuint tex[2] = {0, 0};
@@ -344,6 +355,8 @@ struct State {
     std::unordered_map<GLuint, Units> unitsOf;
     CopySlot slot[kKinds][kSlots];
     ExtraTarget extra;
+    DataTarget data;
+    GLuint black = 0;           // 1x1 transparent black texture: what s_PrevDataBuffer shows before any data exists
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
     int prevSlot[kKinds] = {-1, -1};          // slot that holds the last capture of the previous frame, per kind
@@ -526,6 +539,31 @@ GLuint fallbackTexture(State& st, Kind kind) {
     return tex;
 }
 
+GLuint blackTexture(State& st) {
+    if (st.black) return st.black;
+    Saved saved{};
+    save(saved);
+    while (real.GetError() != 0) {}
+    GLuint t = 0;
+    real.GenTextures(1, &t);
+    real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
+    real.BindTexture(GL_TEXTURE_2D, t);
+    const unsigned char zero[4] = {0, 0, 0, 0};
+    real.TexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(GL_RGBA8), 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    restore(saved);
+    if (real.GetError() != 0) {
+        while (real.GetError() != 0) {}
+        if (t) real.DeleteTextures(1, &t);
+        return 0;
+    }
+    st.black = t;
+    return t;
+}
+
 void skip(State& st, Kind kind) {
     cur(st, kind).valid = false;
     ++st.capSkip;
@@ -705,6 +743,8 @@ struct Bind {
     bool extraBlend = false;     // blending of attachment 1 was switched off for this draw
     int extraUnit = -1;
     GLint prevExtra = 0;
+    int dataUnit = -1;
+    GLint prevData = 0;
 };
 
 GLint lookupUnit(GLuint program, Kind kind) {
@@ -768,6 +808,9 @@ const Units* unitsFor(State& st, GLuint program) {
         u.prevSampler = samplerUnit("s_PrevScreenBuffer");
         u.prevDepthSampler = samplerUnit("s_PrevSceneDepthBuffer");
         u.extraSampler = samplerUnit("s_ExtraBuffer");
+        u.dataSampler = samplerUnit("s_PrevDataBuffer");
+        u.dataPassLoc = real.GetUniformLocation(program, "DataPass");
+        if (u.dataPassLoc >= 0) logf("DATA program=%u DataPass loc=%d s_PrevDataBuffer unit=%d", program, u.dataPassLoc, u.dataSampler);
         {
             GLint outputs = 0;
             if (real.GetProgramInterfaceiv) real.GetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &outputs);
@@ -915,7 +958,7 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && !units->extraWrites) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && units->dataSampler < 0 && units->dataPassLoc < 0 && !units->extraWrites) return bind;
 
     if (units->extraWrites) setupExtra(st, bind);
 
@@ -969,9 +1012,9 @@ Bind bindBuffers(State& st, GLint program) {
     }
 
     // shadow maps: last frame's finished maps; until they exist a white texture reads as depth 1.0 (= lit, uncoloured)
-    auto bindExtra = [&](GLint unit, GLuint wanted, int& unitOut, GLint& prevOut) {
+    auto bindExtra = [&](GLint unit, GLuint wanted, int& unitOut, GLint& prevOut, bool black = false) {
         if (unit < 0) return;
-        const GLuint source = wanted ? wanted : fallbackTexture(st, kDepth);
+        const GLuint source = wanted ? wanted : (black ? blackTexture(st) : fallbackTexture(st, kDepth));
         if (!source) return;
         if (!havePrevActive) {
             bind.prevActive = bind.current = trackedActive(st);
@@ -1003,6 +1046,7 @@ Bind bindBuffers(State& st, GLint program) {
     const Own& dep = st.prevSlot[kDepth] >= 0 ? st.slot[kDepth][st.prevSlot[kDepth]].own : none;
     const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
     bindExtra(units->prevDepthSampler, prevDepthOk ? dep.tex : 0, bind.prevDepthUnit, bind.prevPrevDepth);
+    bindExtra(units->dataSampler, (st.data.readValid && !st.data.failed) ? st.data.tex[st.data.write ^ 1] : 0, bind.dataUnit, bind.prevData, true);
     if (!units->extraWrites) bindExtra(units->extraSampler, (!st.extra.failed && st.extra.own.valid) ? st.extra.own.tex : 0, bind.extraUnit, bind.prevExtra);
     if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
         if (st.vpFrame != st.frame) {
@@ -1033,7 +1077,7 @@ Bind bindBuffers(State& st, GLint program) {
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && !bind.extraFbo) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && bind.dataUnit < 0 && !bind.extraFbo) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -1043,6 +1087,7 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
+    restoreUnit(bind.dataUnit, bind.prevData);
     restoreUnit(bind.extraUnit, bind.prevExtra);
     restoreUnit(bind.prevDepthUnit, bind.prevPrevDepth);
     restoreUnit(bind.prevScreenUnit, bind.prevPrevScreen);
@@ -1241,6 +1286,123 @@ bool cullsOutsideMap(State& st, GLuint program, const Units* units, bool instanc
 // one the game just used, so nothing has to be recorded. Everything we touch is restored afterwards.
 //   opaque caster      ("ShadowPass")            -> opaque depth map; also the all-casters map if that one is already running this frame
 //   transparent caster ("ShadowTransparentPass") -> all-casters map only (depth test against the opaque depth copied into it)
+bool ensureData(State& st, int w, int h) {
+    DataTarget& dt = st.data;
+    if (dt.created && dt.w == w && dt.h == h) return true;
+    if (dt.failed) return false;
+    Saved saved{};
+    save(saved);
+    while (real.GetError() != 0) {}
+    if (dt.created) {
+        for (int i = 0; i < 2; ++i) {
+            if (dt.fbo[i]) real.DeleteFramebuffers(1, &dt.fbo[i]);
+            if (dt.tex[i]) real.DeleteTextures(1, &dt.tex[i]);
+        }
+        if (dt.depth) real.DeleteTextures(1, &dt.depth);
+        dt = DataTarget{};
+    }
+    auto texture = [&](GLuint& t, GLenum format, GLint filter) {
+        real.GenTextures(1, &t);
+        real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
+        real.BindTexture(GL_TEXTURE_2D, t);
+        real.TexStorage2D(GL_TEXTURE_2D, 1, format, w, h);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    };
+    bool ok = true;
+    texture(dt.depth, GL_DEPTH_COMPONENT24, GL_NEAREST);
+    real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    for (int i = 0; i < 2 && ok; ++i) {
+        texture(dt.tex[i], GL_RGBA8, GL_LINEAR);
+        real.GenFramebuffers(1, &dt.fbo[i]);
+        real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, dt.fbo[i]);
+        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dt.tex[i], 0);
+        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, dt.depth, 0);
+        const GLenum buf = GL_COLOR_ATTACHMENT0;
+        real.DrawBuffers(1, &buf);
+        ok = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    restore(saved);
+    if (real.GetError() != 0) ok = false;
+    while (real.GetError() != 0) {}
+    dt.w = w;
+    dt.h = h;
+    if (!ok) {
+        dt.failed = true;
+        logf("DATA target %dx%d could not be created, DataPass is off", w, h);
+        return false;
+    }
+    dt.created = true;
+    logf("DATA target created: %dx%d tex=%u,%u depth=%u", w, h, dt.tex[0], dt.tex[1], dt.depth);
+    return true;
+}
+
+// DataPass: redraws the draw (same geometry, DataPass = 1 so the fragment shader writes its own data) into the half resolution
+// data target. Opaque draws on the default framebuffer only; blending is off there. The finished target is what s_PrevDataBuffer shows next frame.
+template <class Redraw>
+void castData(const Bind& bind, Redraw&& redraw) {
+    if (bind.program <= 0) return;
+    State& st = state();
+    const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
+    if (units->dataPassLoc < 0) return;
+    DataTarget& dt = st.data;
+    if (dt.failed || !real.ClearDepthf) return;
+    GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};
+    real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    if (drawFbo != 0) return;
+    real.GetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[2] < 64 || viewport[3] < 64) return;
+    const int w = (viewport[0] + viewport[2] + 1) / 2, h = (viewport[1] + viewport[3] + 1) / 2;
+    if (!ensureData(st, w, h)) return;
+    ++dt.casts;
+    if (dt.logs < 4 && dt.casts == 1) {
+        ++dt.logs;
+        logf("DATA frame=%u program=%d viewport=%d,%d %dx%d target=%dx%d", st.frame, bind.program, viewport[0], viewport[1], viewport[2], viewport[3], w, h);
+    }
+
+    const GLboolean scissor = real.IsEnabled(GL_SCISSOR_TEST), discard = real.IsEnabled(GL_RASTERIZER_DISCARD), blend = real.IsEnabled(GL_BLEND);
+    GLint scissorBox[4] = {0, 0, 0, 0};
+    if (scissor && real.Scissor) real.GetIntegerv(GL_SCISSOR_BOX, scissorBox);
+    GLboolean colorMask[4] = {1, 1, 1, 1};
+    real.GetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+
+    if (discard) real.Disable(GL_RASTERIZER_DISCARD);
+    if (blend) real.Disable(GL_BLEND);
+    real.ColorMask(1, 1, 1, 1);
+    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, dt.fbo[dt.write]);
+    if (dt.clearedFrame != st.frame) {
+        dt.clearedFrame = st.frame;
+        float clearDepth = 1.0f, clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        real.GetFloatv(GL_DEPTH_CLEAR_VALUE, &clearDepth);
+        real.GetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+        if (scissor) real.Disable(GL_SCISSOR_TEST);
+        GLint dm = 1;
+        real.GetIntegerv(GL_DEPTH_WRITEMASK, &dm);
+        if (!dm) real.DepthMask(1);
+        real.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        real.ClearDepthf(1.0f);
+        real.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        real.ClearDepthf(clearDepth);
+        real.ClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        if (!dm) real.DepthMask(0);
+        if (scissor) real.Enable(GL_SCISSOR_TEST);
+    }
+    real.Viewport(viewport[0] / 2, viewport[1] / 2, (viewport[2] + 1) / 2, (viewport[3] + 1) / 2);
+    if (scissor && real.Scissor) real.Scissor(scissorBox[0] / 2, scissorBox[1] / 2, (scissorBox[2] + 1) / 2, (scissorBox[3] + 1) / 2);
+    real.Uniform4f(units->dataPassLoc, 1.0f, 0.0f, 0.0f, 0.0f);
+    redraw();
+    real.Uniform4f(units->dataPassLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+
+    real.ColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+    if (scissor && real.Scissor) real.Scissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+    if (blend) real.Enable(GL_BLEND);
+    if (discard) real.Enable(GL_RASTERIZER_DISCARD);
+    real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+}
+
 template <class Redraw>
 void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (bind.program <= 0) return;
@@ -1431,6 +1593,8 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
+    st.data = DataTarget{};
+    st.black = 0;
     for (int k = 0; k < kKinds; ++k) { st.lastCaptureSlot[k] = st.prevSlot[k] = -1; st.noCapture[k] = st.noAny[k] = 0; st.regular[k] = false; st.lateNeed[k] = 0; }
     st.worldDraws = st.worldPrev[0] = st.worldPrev[1] = 0;
     st.lastWorld = st.lateDone = false;
@@ -1495,7 +1659,7 @@ void syncFrame(State& st) {
 // The mod then takes the copy itself, in the frame's last switch from a program that uses our buffers (terrain, entities, hand) to one that does not
 // (UI, ...). The number of such draws is learned from the two frames before, so the copy is the finished 3D scene.
 bool isWorldUnits(const Units& u) {
-    return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0;
+    return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0 || u.dataPassLoc >= 0 || u.dataSampler >= 0;
 }
 
 void lateCapture(State& st, bool atClear) {
@@ -1549,24 +1713,28 @@ void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void* ind
     const Bind bind = onDraw();
     resolve(kDrawElements, real.DrawElements)(mode, count, type, indices);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
+    if (count > 0) castData(bind, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     unbindBuffers(bind);
 }
 void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
     const Bind bind = onDraw();
     resolve(kDrawArrays, real.DrawArrays)(mode, first, count);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
+    if (count > 0) castData(bind, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     unbindBuffers(bind);
 }
 void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) {
     const Bind bind = onDraw();
     resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
+    if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     unbindBuffers(bind);
 }
 void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
     const Bind bind = onDraw();
     resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
+    if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     unbindBuffers(bind);
 }
 
@@ -1676,6 +1844,15 @@ void endFrame(State& st) {
         if (st.regular[k]) st.noCapture[k] = 0; else ++st.noCapture[k];
         st.regular[k] = false;
         st.lastCaptureSlot[k] = -1;
+    }
+    if (st.data.created) {
+        if (st.data.clearedFrame == st.frame) {
+            st.data.write ^= 1;
+            st.data.readValid = true;
+            st.data.noWrite = 0;
+        } else if (++st.data.noWrite >= kPrevStaleFrames) {
+            st.data.readValid = false;   // nothing was redrawn for a while (another world, menus): do not show an old picture
+        }
     }
     st.worldPrev[1] = st.worldPrev[0];
     st.worldPrev[0] = st.worldDraws;

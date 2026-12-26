@@ -18,7 +18,7 @@ int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextT
 int bound[32];
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
-int sceneTexSamples=0; bool fboComplete=true; int progUnit[20][2]; int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[20]={}; bool mrtMarker[20]={}; // [prog][kind]
+int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
 int drawSeenUnit3=-1, drawSeenUnit7=-1; int errorOnce=0; float vpM[16]; float lastVP[16]; int vpUploads=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
@@ -48,6 +48,8 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==15){ if(!strcmp(n,"PrevViewProj")) return 550; if(!strcmp(n,"u_viewProj")) return 551; if(!strcmp(n,"s_PrevSceneDepthBuffer")) return 552; return -1; }   // prev depth + PrevViewProj receiver
   if(p==18){ if(!strcmp(n,"PrevViewProj")) return 570; if(!strcmp(n,"u_proj")) return 571; if(!strcmp(n,"u_view")) return 572; return -1; }   // no u_viewProj: proj * view
   if(p==16){ if(!strcmp(n,"ExtraTarget")&&mrtMarker[p]) return 560; return -1; }   // writes the extra target
+  if(p==20){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // DataPass writer + prev data reader
+  if(p==21){ if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // reader only
   if(p==17){ if(!strcmp(n,"s_ExtraBuffer")) return 561; return -1; }   // reads it
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
@@ -61,12 +63,12 @@ void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
-void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==561){*v=6;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==561){*v=6;return;} if(loc==581){*v=9;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
+void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
 void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550||loc==570){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
-void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x;}
+void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
-void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
+void Clear(unsigned){C("Clear"); if(drawFbo>=10&&drawFbo<1000&&dataPassVal==0) ++dataClears;} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int n,const G*b){C("DrawBuffers"); drawBufCount=n; drawBuf[0]=b[0]; drawBuf[1]=n>1?b[1]:0;}
 void GetProgramInterfaceiv(unsigned p,G,G,int*v){*v=interfaceOutputs[p];} void ClearBufferfv(G,int,const float*){C("ClearBufferfv"); ++clearBufCalls;}
 void Enablei(G,unsigned){++blendiCalls; blend1=1;} void Disablei(G,unsigned){++blendiCalls; blend1=0;} unsigned char IsEnabledi(G,unsigned){return blend1;} void PolygonOffset(float,float){C("PolygonOffset");}
@@ -442,6 +444,44 @@ int main(){
     CHECK(st.lateCaptures==lcBefore+1);
     std::printf("late capture checks done (lateCaptures=%u)\n",st.lateCaptures);
   }
+
+  // DataPass: the program is redrawn into the mod's own half resolution target, s_PrevDataBuffer shows the finished previous frame
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=0; fake::readFbo=0; fake::active=0; gGetCurrentSurface=nullptr;
+    State& st=state(); fake::bound[9]=33; fake::blendOn=1; fake::dataPassVal=0;
+    auto nextFrame3=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
+    fake::vp[0]=0; fake::vp[1]=0; fake::vp[2]=2400; fake::vp[3]=1200;
+    nextFrame3(); fake::dataDraws=0; fake::dataClears=0; fake::calls.clear();
+    useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::dataDraws==1 && fake::dataDrawFbo>=10 && fake::dataDrawVp==1200 && fake::dataDrawBlend==0);   // own fbo, half viewport, blending off
+    CHECK(fake::drawFbo==0 && fake::vp[2]==2400 && fake::blendOn==1 && fake::dataPassVal==0);                  // everything put back
+    CHECK(fake::dataSamplerSeen>=100 && fake::dataSamplerSeen!=33 && fake::bound[9]==33);                      // first frame: black fallback, game binding restored
+    CHECK(st.data.created && !st.data.failed && st.data.w==1200 && st.data.h==600);
+    const int blackTex=fake::dataSamplerSeen;
+    drawElementsDetour(4,6,0x1403,nullptr); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::dataDraws==3 && fake::dataClears==1);                                                           // every draw redrawn, cleared once per frame
+    const int writeTex=(int)st.data.tex[st.data.write];
+    nextFrame3(); CHECK(st.data.readValid && (int)st.data.tex[st.data.write^1]==writeTex);
+    fake::dataClears=0; useProgramDetour(21); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::dataSamplerSeen==writeTex && fake::dataSamplerSeen!=blackTex && fake::bound[9]==33);          // reader: last frame's finished target
+    CHECK(fake::dataDraws==3);                                                                                  // a reader alone is not redrawn
+    useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::dataClears==1 && (int)st.data.tex[st.data.write]!=writeTex);                                    // cleared again, writes the other texture
+    // nothing redrawn for a few frames: the old picture is not shown any more
+    for(unsigned i=0;i<kPrevStaleFrames+1;i++) nextFrame3();
+    CHECK(!st.data.readValid);
+    // draws into an offscreen framebuffer are not redrawn
+    fake::drawFbo=2; fake::dataDraws=0; useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::dataDraws==0);
+    fake::drawFbo=0;
+    // tiny viewport (shadow cascade, icons): not redrawn
+    fake::vp[2]=32; fake::vp[3]=32; useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::dataDraws==0);
+    fake::vp[2]=2400; fake::vp[3]=1200;
+    // an incomplete framebuffer turns the feature off for good, the draw itself still happens
+    state().data=DataTarget{}; fake::fboComplete=false; nextFrame3(); fake::dataDraws=0;
+    useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(st.data.failed && fake::dataDraws==0 && fake::drawFbo==0);
+    fake::fboComplete=true; useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::dataDraws==0);
+    state().data=DataTarget{};
+    std::printf("data pass checks done\n"); }
 
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();

@@ -9,6 +9,7 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_ShadowMap`, `s_ShadowAll`, `s_ShadowColor`: shadow maps, including coloured shadows from glass and water
 - `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
 - `s_PrevSceneDepthBuffer`: last frame's `s_SceneDepthBuffer` copy (same rules as `s_PrevScreenBuffer`; something must declare `s_SceneDepthBuffer` for it to be filled)
+- `DataPass` (`vec4`) / `s_PrevDataBuffer`: redraw a program into a mod owned half resolution target and read it next frame (see Data pass)
 - `PrevViewProj` (`mat4`): last frame's `u_viewProj`, set by the mod right before each draw of a program that declares it (for reprojecting the previous-frame buffers)
 - `s_ExtraBuffer` (experimental, v1.3.0): a screen-sized RGBA8 render target next to the game's colour output (see "Extra render target")
 - Every buffer is only copied or drawn when a shader actually uses it
@@ -70,6 +71,21 @@ Opt-in. A program takes part only if it has two fragment outputs (the mod asks G
 - Switched off for good (one log line) when the framebuffer is multisampled, would be incomplete, the game uses attachment 1 itself, or draw buffers / `glClearBufferfv` are missing. Without `glDisablei`, translucent draws blend into the extra target (warning in the log).
 - Log lines start with `EXTRA`.
 - Not verified on a device yet.
+
+## Data pass (v1.5.0)
+
+A program that declares `uniform vec4 DataPass;` is drawn a second time into a mod owned, half resolution RGBA8 target (own depth buffer, cleared once per frame). The second draw runs the same geometry with `DataPass.x = 1`, so the fragment shader can output its own data instead of a colour (an emissive mask, for example). `DataPass.x` is 0 again afterwards.
+
+```glsl
+uniform vec4 DataPass;
+SAMPLER2D(s_PrevDataBuffer, 10);   // last finished frame's target; transparent black until the first one exists
+
+if (DataPass.x > 0.5) { gl_FragColor = vec4(emissive, 0.0, 0.0, 1.0); return; }
+```
+
+- Only draws into the default framebuffer with a viewport of at least 64x64 are redrawn. Blending is off, the game's depth state is kept, the viewport (and scissor box) is halved.
+- The target is double buffered: `s_PrevDataBuffer` always shows the previous completed frame. If nothing was redrawn for 4 frames (menus, another world) it reads black again.
+- The geometry of such programs is drawn twice, so declare `DataPass` only on the programs that need it. If the target cannot be created the feature turns itself off (`DATA target ... could not be created` in the log); `DATA program=... DataPass loc=...` and `DATA frame=...` lines show what it found.
 
 ## Shadows
 
