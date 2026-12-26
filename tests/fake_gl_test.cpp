@@ -46,6 +46,7 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==10){ if(!strcmp(n,"ShadowPass")) return 530; if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"ShadowCull")) return 531; if(!strcmp(n,"GameTimeOfDay")) return 532; if(!strcmp(n,"u_model")) return 533; return -1; }   // terrain caster with culling
   if(p==11){ if(!strcmp(n,"ShadowPass")) return 540; if(!strcmp(n,"s_ShadowMap")) return 501; return -1; }   // Minecraft native program: ShadowPass + s_ShadowMap, no ShadowRes
   if(p==15){ if(!strcmp(n,"PrevViewProj")) return 550; if(!strcmp(n,"u_viewProj")) return 551; if(!strcmp(n,"s_PrevSceneDepthBuffer")) return 552; return -1; }   // prev depth + PrevViewProj receiver
+  if(p==18){ if(!strcmp(n,"PrevViewProj")) return 570; if(!strcmp(n,"u_proj")) return 571; if(!strcmp(n,"u_view")) return 572; return -1; }   // no u_viewProj: proj * view
   if(p==16){ if(!strcmp(n,"ExtraTarget")&&mrtMarker[p]) return 560; return -1; }   // writes the extra target
   if(p==17){ if(!strcmp(n,"s_ExtraBuffer")) return 561; return -1; }   // reads it
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
@@ -54,13 +55,15 @@ float settingsX=0.0f, settingsY=0.0f;
 float modelM[16]; float timeOfDay=0.0f; float cullZ=1.0f;
 void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==533){ for(int i=0;i<16;i++) v[i]=modelM[i]; return; }
+  if(loc==571){ for(int i=0;i<16;i++) v[i]=0; v[0]=2; v[5]=3; v[10]=1; v[15]=1; return; }
+  if(loc==572){ for(int i=0;i<16;i++) v[i]=0; v[0]=v[5]=v[10]=v[15]=1; v[12]=5; return; }
   if(loc==551){ for(int i=0;i<16;i++) v[i]=vpM[i]; return; }
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
 void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==561){*v=6;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
 void DrawElements(G,int,G,const void*){C("DrawElements"); drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
-void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
+void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550||loc==570){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
 void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear");} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
@@ -354,6 +357,11 @@ int main(){
     CHECK(fake::calls["GetUniformfv"]==1 && fake::vpUploads==2);           // the camera matrix is read once per frame, the uniform is set per draw
     frameEnd2(); useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::lastVP[0]==2.0f);
+    // a program without u_viewProj but with u_proj and u_view: PrevViewProj = proj * view
+    for(int i=0;i<16;i++) fake::lastVP[i]=-1.0f;
+    frameEnd2(); useProgramDetour(18); drawElementsDetour(4,6,0x1403,nullptr);
+    frameEnd2(); useProgramDetour(18); drawElementsDetour(4,6,0x1403,nullptr);   // second frame: prev = last frame's proj * view
+    CHECK(fake::lastVP[0]==2.0f && fake::lastVP[5]==3.0f && fake::lastVP[12]==10.0f && fake::lastVP[10]==1.0f);
     std::printf("prev depth / PrevViewProj checks done\n"); }
 
   // extra render target (MRT, opt-in)

@@ -266,6 +266,7 @@ struct Units {
     GLint prevDepthSampler = -1;   // texture unit of s_PrevSceneDepthBuffer (last frame's SceneDepthBuffer), -1 if the program has none
     GLint prevVPLoc = -1;       // location of the "PrevViewProj" mat4 (last frame's u_viewProj, filled by the mod), -1 if absent
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
+    GLint projLoc = -1, viewLoc = -1;   // u_proj / u_view: used (proj * view) when the program has no u_viewProj
     mutable int vpLogs = 0;             // diagnostics already written for PrevViewProj
     GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
     bool extraWrites = false;   // the program writes a second fragment output (or declares the ExtraTarget marker): draw it into the extra target
@@ -788,7 +789,14 @@ const Units* unitsFor(State& st, GLuint program) {
             }
         }
         logf("PrevViewProj program=%u prev loc=%d u_viewProj loc=%d", program, u.prevVPLoc, u.curVPLoc);
-        if (u.curVPLoc < 0) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
+        if (u.prevVPLoc >= 0 && u.curVPLoc < 0) {
+            u.projLoc = real.GetUniformLocation(program, "u_proj");
+            if (u.projLoc < 0) u.projLoc = real.GetUniformLocation(program, "u_proj[0]");
+            u.viewLoc = real.GetUniformLocation(program, "u_view");
+            if (u.viewLoc < 0) u.viewLoc = real.GetUniformLocation(program, "u_view[0]");
+            logf("PrevViewProj program=%u no u_viewProj: u_proj loc=%d u_view loc=%d", program, u.projLoc, u.viewLoc);
+        }
+        if (u.curVPLoc < 0 && !(u.projLoc >= 0 && u.viewLoc >= 0)) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -988,7 +996,19 @@ Bind bindBuffers(State& st, GLint program) {
     if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
         if (st.vpFrame != st.frame) {
             st.vpFrame = st.frame;
-            real.GetUniformfv(static_cast<GLuint>(program), units->curVPLoc, st.curVP);
+            if (units->curVPLoc >= 0) {
+                real.GetUniformfv(static_cast<GLuint>(program), units->curVPLoc, st.curVP);
+            } else {
+                float P[16], V[16];
+                real.GetUniformfv(static_cast<GLuint>(program), units->projLoc, P);
+                real.GetUniformfv(static_cast<GLuint>(program), units->viewLoc, V);
+                for (int c = 0; c < 4; ++c)
+                    for (int r = 0; r < 4; ++r) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < 4; ++k) sum += P[k * 4 + r] * V[c * 4 + k];
+                        st.curVP[c * 4 + r] = sum;
+                    }
+            }
             st.haveCurVP = true;
         }
         real.UniformMatrix4fv(units->prevVPLoc, 1, 0, st.havePrevVP ? st.prevVP : st.curVP);
