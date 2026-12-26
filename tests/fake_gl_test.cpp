@@ -363,13 +363,13 @@ int main(){
     frameEnd2(); useProgramDetour(18); drawElementsDetour(4,6,0x1403,nullptr);   // second frame: prev = last frame's proj * view
     CHECK(fake::lastVP[0]==2.0f && fake::lastVP[5]==3.0f && fake::lastVP[12]==10.0f && fake::lastVP[10]==1.0f);
     // no capture for a few frames (another world without transparent geometry): the prev buffers must not serve the old picture
-    { State& st=state(); st.prevSlot[kScreen]=0; st.prevSlot[kDepth]=0; st.noCapture[kScreen]=st.noCapture[kDepth]=0; st.lastCaptureSlot[kScreen]=st.lastCaptureSlot[kDepth]=-1;
+    { State& st=state(); st.prevSlot[kScreen]=0; st.prevSlot[kDepth]=0; st.noAny[kScreen]=st.noAny[kDepth]=0; st.lastCaptureSlot[kScreen]=st.lastCaptureSlot[kDepth]=-1;
       for(unsigned i=0;i<kPrevStaleFrames-1;i++){ frameEnd2(); }
       CHECK(st.prevSlot[kScreen]==0 && st.prevSlot[kDepth]==0);   // still fresh enough
       frameEnd2();
       CHECK(st.prevSlot[kScreen]==-1 && st.prevSlot[kDepth]==-1);
-      st.lastCaptureSlot[kScreen]=0; frameEnd2();
-      CHECK(st.prevSlot[kScreen]==0 && st.noCapture[kScreen]==0); }
+      st.lastCaptureSlot[kScreen]=0; st.regular[kScreen]=true; frameEnd2();
+      CHECK(st.prevSlot[kScreen]==0 && st.noAny[kScreen]==0 && st.noCapture[kScreen]==0); }
     std::printf("prev depth / PrevViewProj checks done\n"); }
 
   // extra render target (MRT, opt-in)
@@ -410,6 +410,29 @@ int main(){
     CHECK(fake::att1Tex==0 && !state().extra.failed);
     fake::drawFbo=2;
     std::printf("extra target checks done\n"); }
+
+  // late capture: no shader pass takes the copy, the mod takes it before the first draw of a program that does not use our buffers
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=0; fake::readFbo=0; fake::readBuffer=0x0405; gGetCurrentSurface=nullptr; fake::active=0;
+    State& st=state();
+    auto nextFrame2=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
+    nextFrame2(); nextFrame2();
+    for(int i=0;i<3;i++){ useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr); }   // world draws: prev-depth receiver
+    nextFrame2();
+    for(int i=0;i<3;i++){ useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr); }
+    nextFrame2();
+    // steady state: 3 world draws per frame, no shader pass captures
+    fake::calls.clear();
+    useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr); useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);
+    useProgramDetour(19); drawElementsDetour(4,6,0x1403,nullptr);          // non-world draw too early (2 of 3 world draws): nothing yet
+    CHECK(fake::calls["BlitFramebuffer"]==0 && st.lastCaptureSlot[kDepth]<0);
+    useProgramDetour(15); drawElementsDetour(4,6,0x1403,nullptr);          // third world draw
+    useProgramDetour(19); drawElementsDetour(4,6,0x1403,nullptr);          // first non-world draw after the last world draw: late capture
+    CHECK(st.lateCaptures>=1 && st.lastCaptureSlot[kScreen]<0 && st.lateDone);   // prev screen is not read by program 15, only prev depth
+    const int blitsAfter=fake::calls["BlitFramebuffer"];
+    useProgramDetour(19); drawElementsDetour(4,6,0x1403,nullptr);          // only once per frame
+    CHECK(fake::calls["BlitFramebuffer"]==blitsAfter);
+    std::printf("late capture checks done (lateCaptures=%u)\n",st.lateCaptures);
+  }
 
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();

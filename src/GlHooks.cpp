@@ -347,7 +347,13 @@ struct State {
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
     int prevSlot[kKinds] = {-1, -1};          // slot that holds the last capture of the previous frame, per kind
-    unsigned noCapture[kKinds] = {0, 0};      // frames in a row without any capture of that kind
+    unsigned noCapture[kKinds] = {0, 0};      // frames in a row without a capture taken by a shader pass (s_ScreenBuffer / s_SceneDepthBuffer)
+    unsigned noAny[kKinds] = {0, 0};          // frames in a row without any capture at all (shader pass or late capture)
+    bool regular[kKinds] = {false, false};    // a shader pass took the copy this frame
+    unsigned lateNeed[kKinds] = {0, 0};       // last frame a program that reads the s_Prev* buffer of that kind drew (+1)
+    unsigned worldDraws = 0, worldPrev[2] = {0, 0};   // draws of programs that use our buffers, this frame and the two before
+    bool lastWorld = false, lateDone = false;
+    unsigned lateCaptures = 0;
     float curVP[16] = {}, prevVP[16] = {};    // u_viewProj of this / the previous frame
     bool haveCurVP = false, havePrevVP = false;
     unsigned vpFrame = 0xFFFFFFFFu;
@@ -939,6 +945,7 @@ Bind bindBuffers(State& st, GLint program) {
                 ++sl.copiesThisFrame;
                 capture(st, static_cast<Kind>(k));
                 st.lastCaptureSlot[k] = si;
+                st.regular[k] = true;
             } else {
                 ++sl.kindDraws;
             }
@@ -990,6 +997,8 @@ Bind bindBuffers(State& st, GLint program) {
     static const Own none{};
     const Own& scr = st.prevSlot[kScreen] >= 0 ? st.slot[kScreen][st.prevSlot[kScreen]].own : none;
     const bool prevOk = !scr.failed && scr.valid && scr.tex;
+    if (units->prevSampler >= 0) st.lateNeed[kScreen] = st.frame + 1;
+    if (units->prevDepthSampler >= 0) st.lateNeed[kDepth] = st.frame + 1;
     bindExtra(units->prevSampler, prevOk ? scr.tex : 0, bind.prevScreenUnit, bind.prevPrevScreen);
     const Own& dep = st.prevSlot[kDepth] >= 0 ? st.slot[kDepth][st.prevSlot[kDepth]].own : none;
     const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
@@ -1422,7 +1431,9 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
-    for (int k = 0; k < kKinds; ++k) { st.lastCaptureSlot[k] = st.prevSlot[k] = -1; st.noCapture[k] = 0; }
+    for (int k = 0; k < kKinds; ++k) { st.lastCaptureSlot[k] = st.prevSlot[k] = -1; st.noCapture[k] = st.noAny[k] = 0; st.regular[k] = false; st.lateNeed[k] = 0; }
+    st.worldDraws = st.worldPrev[0] = st.worldPrev[1] = 0;
+    st.lastWorld = st.lateDone = false;
     st.haveCurVP = st.havePrevVP = false;
     st.vpFrame = 0xFFFFFFFFu;
     for (int k = 0; k < kKinds; ++k) {
@@ -1480,6 +1491,38 @@ void syncFrame(State& st) {
     }
 }
 
+// Late capture: when no shader pass takes the screen / depth copy (a view without water or glass), the s_Prev* buffers would stay empty.
+// The mod then takes the copy itself, in the frame's last switch from a program that uses our buffers (terrain, entities, hand) to one that does not
+// (UI, ...). The number of such draws is learned from the two frames before, so the copy is the finished 3D scene.
+bool isWorldUnits(const Units& u) {
+    return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0;
+}
+
+void lateCapture(State& st) {
+    const unsigned target = std::min(st.worldPrev[0], st.worldPrev[1]);
+    if (target == 0 || st.worldDraws < target) return;
+    bool want[kKinds];
+    bool any = false;
+    for (int k = 0; k < kKinds; ++k) {
+        want[k] = st.lateNeed[k] + 2 >= st.frame + 1 && st.noCapture[k] >= 1 && !st.regular[k];
+        any = any || want[k];
+    }
+    if (!any) return;
+    GLint fbo = 0;
+    real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    st.lateDone = true;
+    if (fbo != 0) return;
+    ++st.lateCaptures;
+    if (st.lateCaptures <= 6 || st.lateCaptures % 600 == 0) logf("LATE capture #%u: frame=%u worldDraws=%u target=%u screen=%d depth=%d", st.lateCaptures, st.frame, st.worldDraws, target, want[kScreen] ? 1 : 0, want[kDepth] ? 1 : 0);
+    for (int k = 0; k < kKinds; ++k) {
+        if (!want[k]) continue;
+        const int si = slotFor(st, static_cast<Kind>(k), -1);
+        st.curSlot[k] = si;
+        capture(st, static_cast<Kind>(k));
+        st.lastCaptureSlot[k] = si;
+    }
+}
+
 Bind onDraw() {
     if (!gActive.load(std::memory_order_relaxed)) return {};
     State& st = state();
@@ -1490,6 +1533,12 @@ Bind onDraw() {
     if (program < 0) {
         real.GetIntegerv(GL_CURRENT_PROGRAM, &program);
         if (!st.tr.bad) st.tr.program = program;
+    }
+    if (program > 0) {
+        const bool world = isWorldUnits(*unitsFor(st, static_cast<GLuint>(program)));
+        if (world) ++st.worldDraws;
+        else if (st.lastWorld && !st.lateDone) lateCapture(st);
+        st.lastWorld = world;
     }
     Bind bind = bindBuffers(st, program);
     bind.program = program;
@@ -1607,12 +1656,18 @@ void endFrame(State& st) {
     for (int k = 0; k < kKinds; ++k) {
         if (st.lastCaptureSlot[k] >= 0) {
             st.prevSlot[k] = st.lastCaptureSlot[k];
-            st.noCapture[k] = 0;
-        } else if (++st.noCapture[k] >= kPrevStaleFrames) {
-            st.prevSlot[k] = -1;   // nothing captured for a while (no pass that takes the copy is drawing, e.g. another world): do not keep serving an old picture
+            st.noAny[k] = 0;
+        } else if (++st.noAny[k] >= kPrevStaleFrames) {
+            st.prevSlot[k] = -1;   // nothing captured for a while (e.g. another world and no late capture possible): do not keep serving an old picture
         }
+        if (st.regular[k]) st.noCapture[k] = 0; else ++st.noCapture[k];
+        st.regular[k] = false;
         st.lastCaptureSlot[k] = -1;
     }
+    st.worldPrev[1] = st.worldPrev[0];
+    st.worldPrev[0] = st.worldDraws;
+    st.worldDraws = 0;
+    st.lastWorld = st.lateDone = false;
     if (st.haveCurVP) {
         std::memcpy(st.prevVP, st.curVP, sizeof(st.prevVP));
         st.havePrevVP = true;
