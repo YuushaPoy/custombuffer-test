@@ -87,6 +87,7 @@ constexpr GLenum kShadowFormat = GL_DEPTH_COMPONENT16;   // default (ShadowRes.y
 constexpr float kShadowPolySlope = 2.0f, kShadowPolyUnits = 4.0f;  // slope-scaled depth bias while casting
 constexpr int kTrackedUnits = 32;
 constexpr unsigned kRevalidateFrames = 60;
+constexpr unsigned kPrevStaleFrames = 4;   // frames without any capture after which the s_Prev* buffers fall back to white
 constexpr unsigned kVerifyMask = 1023;
 constexpr GLenum GL_ATTACHMENT_RED_SIZE = 0x8212, GL_ATTACHMENT_ALPHA_SIZE = 0x8215;
 
@@ -346,6 +347,7 @@ struct State {
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
     int prevSlot[kKinds] = {-1, -1};          // slot that holds the last capture of the previous frame, per kind
+    unsigned noCapture[kKinds] = {0, 0};      // frames in a row without any capture of that kind
     float curVP[16] = {}, prevVP[16] = {};    // u_viewProj of this / the previous frame
     bool haveCurVP = false, havePrevVP = false;
     unsigned vpFrame = 0xFFFFFFFFu;
@@ -1420,7 +1422,7 @@ void onContextChanged(State& st, void* ctx) {
     st.tr.bad = bad;
     ++st.epoch;
     st.sh = Shadow{};
-    for (int k = 0; k < kKinds; ++k) st.lastCaptureSlot[k] = st.prevSlot[k] = -1;
+    for (int k = 0; k < kKinds; ++k) { st.lastCaptureSlot[k] = st.prevSlot[k] = -1; st.noCapture[k] = 0; }
     st.haveCurVP = st.havePrevVP = false;
     st.vpFrame = 0xFFFFFFFFu;
     for (int k = 0; k < kKinds; ++k) {
@@ -1603,7 +1605,12 @@ void renderbufferStorageMultisampleDetour(GLenum target, GLsizei samples, GLenum
 
 void endFrame(State& st) {
     for (int k = 0; k < kKinds; ++k) {
-        if (st.lastCaptureSlot[k] >= 0) st.prevSlot[k] = st.lastCaptureSlot[k];
+        if (st.lastCaptureSlot[k] >= 0) {
+            st.prevSlot[k] = st.lastCaptureSlot[k];
+            st.noCapture[k] = 0;
+        } else if (++st.noCapture[k] >= kPrevStaleFrames) {
+            st.prevSlot[k] = -1;   // nothing captured for a while (no pass that takes the copy is drawing, e.g. another world): do not keep serving an old picture
+        }
         st.lastCaptureSlot[k] = -1;
     }
     if (st.haveCurVP) {

@@ -362,6 +362,14 @@ int main(){
     frameEnd2(); useProgramDetour(18); drawElementsDetour(4,6,0x1403,nullptr);
     frameEnd2(); useProgramDetour(18); drawElementsDetour(4,6,0x1403,nullptr);   // second frame: prev = last frame's proj * view
     CHECK(fake::lastVP[0]==2.0f && fake::lastVP[5]==3.0f && fake::lastVP[12]==10.0f && fake::lastVP[10]==1.0f);
+    // no capture for a few frames (another world without transparent geometry): the prev buffers must not serve the old picture
+    { State& st=state(); st.prevSlot[kScreen]=0; st.prevSlot[kDepth]=0; st.noCapture[kScreen]=st.noCapture[kDepth]=0; st.lastCaptureSlot[kScreen]=st.lastCaptureSlot[kDepth]=-1;
+      for(unsigned i=0;i<kPrevStaleFrames-1;i++){ frameEnd2(); }
+      CHECK(st.prevSlot[kScreen]==0 && st.prevSlot[kDepth]==0);   // still fresh enough
+      frameEnd2();
+      CHECK(st.prevSlot[kScreen]==-1 && st.prevSlot[kDepth]==-1);
+      st.lastCaptureSlot[kScreen]=0; frameEnd2();
+      CHECK(st.prevSlot[kScreen]==0 && st.noCapture[kScreen]==0); }
     std::printf("prev depth / PrevViewProj checks done\n"); }
 
   // extra render target (MRT, opt-in)

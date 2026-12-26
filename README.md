@@ -53,6 +53,7 @@ SAMPLER2D_AUTOREG(s_PrevSceneDepthBuffer);
 uniform mat4 PrevViewProj;
 ```
 
+- If nothing is captured for 4 frames in a row (no pass that takes the copy is drawing, for example in a world without water or glass in view), the previous-frame buffers fall back to the white 1x1 texture instead of serving an old picture.
 - The previous-frame buffers are the last copies taken during the previous frame (normally the transparent pass, which sees the whole scene). They stay valid for every pass that draws **before** the pass that takes the new copy; a pass that draws after it reads the current frame's data instead.
 - Both need a pass that declares `s_ScreenBuffer` / `s_SceneDepthBuffer`, otherwise nothing is ever copied and the 1x1 white fallback is bound.
 - `PrevViewProj` equals the current matrix on the first frame. Positions are camera relative, so a reprojection also has to add the camera movement between the two frames to the position first.
