@@ -32,8 +32,6 @@ using GLint = int;
 using GLsizei = int;
 using GLboolean = unsigned char;
 using GLbitfield = unsigned int;
-using GLsizeiptr = long;
-using GLintptr = long;
 
 constexpr GLenum GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9;
 constexpr GLenum GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA, GL_RENDERBUFFER = 0x8D41;
@@ -60,8 +58,6 @@ constexpr GLenum GL_RGBA8 = 0x8058, GL_RGB8 = 0x8051, GL_SRGB8_ALPHA8 = 0x8C43, 
                  GL_RGB10_A2 = 0x8059, GL_RGB565 = 0x8D62, GL_RGBA4 = 0x8056, GL_RGB5_A1 = 0x8057;
 constexpr GLenum GL_BACK = 0x0405, GL_SAMPLES = 0x80A9;
 constexpr GLenum GL_RGBA = 0x1908, GL_UNSIGNED_BYTE = 0x1401;
-constexpr GLenum GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED, GL_STREAM_READ = 0x88E1;
-constexpr GLbitfield GL_MAP_READ_BIT = 0x0001;
 constexpr GLenum GL_READ_BUFFER = 0x0C02, GL_COLOR_ATTACHMENT0_ENUM = 0x8CE0;
 constexpr GLenum GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE = 0x8CD3, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER = 0x8CD4;
 constexpr GLenum GL_DEPTH_FUNC = 0x0B74, GL_DEPTH_WRITEMASK = 0x0B72, GL_DEPTH_TEST = 0x0B71, GL_DEPTH_CLEAR_VALUE = 0x0B73;
@@ -158,13 +154,6 @@ struct Gl {
     void (*Enablei)(GLenum, GLuint);
     void (*Disablei)(GLenum, GLuint);
     GLboolean (*IsEnabledi)(GLenum, GLuint);
-    // optional, only for the point light scan (PBO readback)
-    void (*GenBuffers)(GLsizei, GLuint*);
-    void (*BindBuffer)(GLenum, GLuint);
-    void (*BufferData)(GLenum, GLsizeiptr, const void*, GLenum);
-    void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
-    void* (*MapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
-    GLboolean (*UnmapBuffer)(GLenum);
 };
 Gl real{};
 
@@ -280,11 +269,6 @@ struct Units {
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
     GLint dataPassLoc = -1;     // "DataPass" (vec4): the mod redraws the program into the data target with x = 1
     GLint dataSampler = -1;     // texture unit of s_PrevDataBuffer, -1 if the program has none
-    GLint lightLoc[4] = {-1, -1, -1, -1};   // "PointLight0..3" (vec4: xyz = light position relative to the camera, w = radius, 0 = unused)
-    GLint ptPassLoc = -1;       // "PointShadowPass" (vec4): the mod redraws the program into the point light atlas with x = face (1..6), y = light
-    GLint ptSampler = -1;       // texture unit of s_PointShadow, -1 if the program has none
-    GLint camLoc = -1;          // "CameraPosition" (vec4): read by the mod to keep lights in world space
-    mutable unsigned lightFrame = 0xFFFFFFFFu;
     GLint projLoc = -1, viewLoc = -1;   // u_proj / u_view: used (proj * view) when the program has no u_viewProj
     mutable int vpLogs = 0;             // diagnostics already written for PrevViewProj
     GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
@@ -353,41 +337,6 @@ struct Track {
     bool bad = false;
     Track() { std::fill(std::begin(bound2d), std::end(bound2d), -1); }
 };
-constexpr int kMaxLights = 4, kPtLights = 2;
-constexpr unsigned kScanInterval = 6, kLightKeep = 150;
-constexpr float kLightRadius = 14.0f;
-constexpr int kPointRes = 192;
-struct PointLights {
-    struct L { float abs[3] = {0.0f, 0.0f, 0.0f}; unsigned seen = 0; bool used = false; };
-    L l[kMaxLights];
-    bool wanted = false;
-    float camAbs[3] = {0.0f, 0.0f, 0.0f};
-    unsigned camFrame = 0xFFFFFFFFu;
-    bool camOk = false;
-    // scan: DataPass = 2 redraw into a quarter resolution target, read back asynchronously
-    DataTarget scan;
-    bool scanDrawn = false, noPbo = false, pending = false;
-    float scanP[16] = {}, scanV[16] = {}, scanCam[3] = {0.0f, 0.0f, 0.0f};
-    bool scanMat = false;
-    int scanW = 0, scanH = 0;
-    GLuint pbo = 0;
-    long pboBytes = 0;
-    unsigned pendingFrame = 0;
-    int pendW = 0, pendH = 0;
-    float pendP[16] = {}, pendV[16] = {}, pendCam[3] = {0.0f, 0.0f, 0.0f};
-    bool pendMat = false;
-    // per frame view: lights sorted by distance, positions relative to the camera
-    unsigned orderFrame = 0xFFFFFFFFu;
-    int count = 0;
-    int order[kMaxLights] = {0, 1, 2, 3};
-    float rel[kMaxLights][3] = {};
-    // point light shadow atlas: 3 x 2 faces per light, lights stacked, double buffered
-    GLuint tex[2] = {0, 0}, fbo[2] = {0, 0};
-    int write = 0;
-    bool created = false, failed = false, readValid = false;
-    unsigned clearedFrame = 0xFFFFFFFFu, noWrite = 0;
-    unsigned logs = 0, casts = 0, culled = 0, detections = 0;
-};
 struct State {
     void* ctx = nullptr;
     unsigned frame = 0;
@@ -407,7 +356,6 @@ struct State {
     CopySlot slot[kKinds][kSlots];
     ExtraTarget extra;
     DataTarget data;
-    PointLights pl;
     GLuint black = 0;           // 1x1 transparent black texture: what s_PrevDataBuffer shows before any data exists
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
@@ -797,8 +745,6 @@ struct Bind {
     GLint prevExtra = 0;
     int dataUnit = -1;
     GLint prevData = 0;
-    int ptUnit = -1;
-    GLint prevPt = 0;
 };
 
 GLint lookupUnit(GLuint program, Kind kind) {
@@ -864,23 +810,6 @@ const Units* unitsFor(State& st, GLuint program) {
         u.extraSampler = samplerUnit("s_ExtraBuffer");
         u.dataSampler = samplerUnit("s_PrevDataBuffer");
         u.dataPassLoc = real.GetUniformLocation(program, "DataPass");
-        {
-            static const char* const names[4] = {"PointLight0", "PointLight1", "PointLight2", "PointLight3"};
-            for (int i = 0; i < 4; ++i) u.lightLoc[i] = real.GetUniformLocation(program, names[i]);
-            u.ptPassLoc = real.GetUniformLocation(program, "PointShadowPass");
-            u.ptSampler = samplerUnit("s_PointShadow");
-            u.camLoc = real.GetUniformLocation(program, "CameraPosition");
-            if (u.dataPassLoc >= 0 || u.lightLoc[0] >= 0 || u.ptPassLoc >= 0) {
-                u.projLoc = real.GetUniformLocation(program, "u_proj");
-                if (u.projLoc < 0) u.projLoc = real.GetUniformLocation(program, "u_proj[0]");
-                u.viewLoc = real.GetUniformLocation(program, "u_view");
-                if (u.viewLoc < 0) u.viewLoc = real.GetUniformLocation(program, "u_view[0]");
-            }
-            if (u.lightLoc[0] >= 0 || u.ptPassLoc >= 0 || u.ptSampler >= 0) {
-                st.pl.wanted = true;
-                logf("POINT program=%u PointLight0=%d PointShadowPass=%d s_PointShadow unit=%d CameraPosition=%d DataPass=%d proj=%d view=%d", program, u.lightLoc[0], u.ptPassLoc, u.ptSampler, u.camLoc, u.dataPassLoc, u.projLoc, u.viewLoc);
-            }
-        }
         if (u.dataPassLoc >= 0) logf("DATA program=%u DataPass loc=%d s_PrevDataBuffer unit=%d", program, u.dataPassLoc, u.dataSampler);
         {
             GLint outputs = 0;
@@ -923,7 +852,7 @@ const Units* unitsFor(State& st, GLuint program) {
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
         if (u.modelLoc < 0) u.modelLoc = real.GetUniformLocation(program, "u_model[0]");
-        if ((u.cullLoc < 0 || u.timeLoc < 0) && u.ptPassLoc < 0) u.modelLoc = -1;   // neither a culling nor a point light program: never query the model matrix
+        if (u.cullLoc < 0 || u.timeLoc < 0) u.modelLoc = -1;   // not a culling program: never query the model matrix
         known = st.unitsOf.emplace(program, u).first;
     }
     st.lastProgram = program;
@@ -1024,17 +953,14 @@ bool setupExtra(State& st, Bind& bind) {
     return true;
 }
 
-void plUniforms(State& st, GLuint program, const Units* units);
-
 Bind bindBuffers(State& st, GLint program) {
     Bind bind;
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && units->dataSampler < 0 && units->dataPassLoc < 0 && units->lightLoc[0] < 0 && units->ptSampler < 0 && !units->extraWrites) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && units->dataSampler < 0 && units->dataPassLoc < 0 && !units->extraWrites) return bind;
 
     if (units->extraWrites) setupExtra(st, bind);
-    plUniforms(st, static_cast<GLuint>(program), units);
 
     bool havePrevActive = false;
     for (int k = 0; k < kKinds; ++k) {
@@ -1120,7 +1046,6 @@ Bind bindBuffers(State& st, GLint program) {
     const Own& dep = st.prevSlot[kDepth] >= 0 ? st.slot[kDepth][st.prevSlot[kDepth]].own : none;
     const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
     bindExtra(units->prevDepthSampler, prevDepthOk ? dep.tex : 0, bind.prevDepthUnit, bind.prevPrevDepth);
-    bindExtra(units->ptSampler, (st.pl.readValid && !st.pl.failed) ? st.pl.tex[st.pl.write ^ 1] : 0, bind.ptUnit, bind.prevPt);
     bindExtra(units->dataSampler, (st.data.readValid && !st.data.failed) ? st.data.tex[st.data.write ^ 1] : 0, bind.dataUnit, bind.prevData, true);
     if (!units->extraWrites) bindExtra(units->extraSampler, (!st.extra.failed && st.extra.own.valid) ? st.extra.own.tex : 0, bind.extraUnit, bind.prevExtra);
     if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
@@ -1152,7 +1077,7 @@ Bind bindBuffers(State& st, GLint program) {
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && bind.dataUnit < 0 && bind.ptUnit < 0 && !bind.extraFbo) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && bind.dataUnit < 0 && !bind.extraFbo) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -1162,7 +1087,6 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
-    restoreUnit(bind.ptUnit, bind.prevPt);
     restoreUnit(bind.dataUnit, bind.prevData);
     restoreUnit(bind.extraUnit, bind.prevExtra);
     restoreUnit(bind.prevDepthUnit, bind.prevPrevDepth);
@@ -1362,7 +1286,8 @@ bool cullsOutsideMap(State& st, GLuint program, const Units* units, bool instanc
 // one the game just used, so nothing has to be recorded. Everything we touch is restored afterwards.
 //   opaque caster      ("ShadowPass")            -> opaque depth map; also the all-casters map if that one is already running this frame
 //   transparent caster ("ShadowTransparentPass") -> all-casters map only (depth test against the opaque depth copied into it)
-bool ensureData(DataTarget& dt, int w, int h) {
+bool ensureData(State& st, int w, int h) {
+    DataTarget& dt = st.data;
     if (dt.created && dt.w == w && dt.h == h) return true;
     if (dt.failed) return false;
     Saved saved{};
@@ -1417,36 +1342,20 @@ bool ensureData(DataTarget& dt, int w, int h) {
 // DataPass: redraws the draw (same geometry, DataPass = 1 so the fragment shader writes its own data) into the half resolution
 // data target. Opaque draws on the default framebuffer only; blending is off there. The finished target is what s_PrevDataBuffer shows next frame.
 template <class Redraw>
-void castInto(const Bind& bind, Redraw&& redraw, DataTarget& dt, int div, float mode, bool scan) {
+void castData(const Bind& bind, Redraw&& redraw) {
     if (bind.program <= 0) return;
     State& st = state();
     const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
     if (units->dataPassLoc < 0) return;
+    DataTarget& dt = st.data;
     if (dt.failed || !real.ClearDepthf) return;
     GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};
     real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
     if (drawFbo != 0) return;
     real.GetIntegerv(GL_VIEWPORT, viewport);
     if (viewport[2] < 64 || viewport[3] < 64) return;
-    const int w = (viewport[0] + viewport[2] + div - 1) / div, h = (viewport[1] + viewport[3] + div - 1) / div;
-    if (!ensureData(dt, w, h)) return;
-    if (scan && !st.pl.scanDrawn) {
-        PointLights& pl = st.pl;
-        pl.scanDrawn = true;
-        pl.scanW = w;
-        pl.scanH = h;
-        pl.scanMat = units->projLoc >= 0 && units->viewLoc >= 0;
-        if (pl.scanMat) {
-            real.GetUniformfv(static_cast<GLuint>(bind.program), units->projLoc, pl.scanP);
-            real.GetUniformfv(static_cast<GLuint>(bind.program), units->viewLoc, pl.scanV);
-        }
-        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (units->camLoc >= 0) {
-            real.GetUniformfv(static_cast<GLuint>(bind.program), units->camLoc, c);
-            pl.camOk = true;
-        }
-        pl.scanCam[0] = c[0]; pl.scanCam[1] = c[1]; pl.scanCam[2] = c[2];
-    }
+    const int w = (viewport[0] + viewport[2] + 1) / 2, h = (viewport[1] + viewport[3] + 1) / 2;
+    if (!ensureData(st, w, h)) return;
     ++dt.casts;
     if (dt.logs < 4 && dt.casts == 1) {
         ++dt.logs;
@@ -1480,9 +1389,9 @@ void castInto(const Bind& bind, Redraw&& redraw, DataTarget& dt, int div, float 
         if (!dm) real.DepthMask(0);
         if (scissor) real.Enable(GL_SCISSOR_TEST);
     }
-    real.Viewport(viewport[0] / div, viewport[1] / div, (viewport[2] + div - 1) / div, (viewport[3] + div - 1) / div);
-    if (scissor && real.Scissor) real.Scissor(scissorBox[0] / div, scissorBox[1] / div, (scissorBox[2] + div - 1) / div, (scissorBox[3] + div - 1) / div);
-    real.Uniform4f(units->dataPassLoc, mode, 0.0f, 0.0f, 0.0f);
+    real.Viewport(viewport[0] / 2, viewport[1] / 2, (viewport[2] + 1) / 2, (viewport[3] + 1) / 2);
+    if (scissor && real.Scissor) real.Scissor(scissorBox[0] / 2, scissorBox[1] / 2, (scissorBox[2] + 1) / 2, (scissorBox[3] + 1) / 2);
+    real.Uniform4f(units->dataPassLoc, 1.0f, 0.0f, 0.0f, 0.0f);
     redraw();
     real.Uniform4f(units->dataPassLoc, 0.0f, 0.0f, 0.0f, 0.0f);
 
@@ -1492,389 +1401,6 @@ void castInto(const Bind& bind, Redraw&& redraw, DataTarget& dt, int div, float 
     if (discard) real.Enable(GL_RASTERIZER_DISCARD);
     real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
-}
-
-
-template <class Redraw>
-void castData(const Bind& bind, Redraw&& redraw) {
-    castInto(bind, redraw, state().data, 2, 1.0f, false);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Point lights (experimental, opt-in): the mod finds emissive blocks on screen and optionally renders shadow maps for them.
-//   scan    programs with DataPass are redrawn every kScanInterval frames with DataPass.x = 2 into a quarter resolution target.
-//           The shader writes rgb = clip w of the pixel (24 bit, 0..256 blocks) and a = 1 for light sources, 0 otherwise.
-//           The target is read back through a PBO two frames later and clustered into up to 4 lights (world space).
-//   deliver programs with PointLight0..3 get xyz = light position relative to the camera, w = radius (0 = unused).
-//   shadow  programs with PointShadowPass are redrawn per light and cube face into an atlas (s_PointShadow, last finished frame).
-// ---------------------------------------------------------------------------------------------------------------------
-struct PlDet { float rel[3]; unsigned pix; };
-
-int plDetect(const unsigned char* px, int w, int h, const float* P, const float* V, PlDet* out, int maxOut) {
-    if (!px || w <= 0 || h <= 0 || std::fabs(P[0]) < 1e-6f || std::fabs(P[5]) < 1e-6f || std::fabs(P[11]) < 0.5f) return 0;
-    const int cw = (w + 3) / 4, ch = (h + 3) / 4;
-    struct Acc { double s[3]; unsigned n; };
-    std::vector<Acc> cells(static_cast<size_t>(cw) * ch, Acc{{0.0, 0.0, 0.0}, 0});
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const unsigned char* q = px + (static_cast<size_t>(y) * w + x) * 4;
-            if (q[3] < 128) continue;
-            const double wd = ((q[0] << 16) | (q[1] << 8) | q[2]) / 16777215.0 * 256.0;
-            if (wd < 0.05) continue;
-            const double ndcx = (x + 0.5) / w * 2.0 - 1.0, ndcy = (y + 0.5) / h * 2.0 - 1.0;
-            const double z = wd / P[11];
-            const double vx = (ndcx * wd - P[8] * z - P[12]) / P[0], vy = (ndcy * wd - P[9] * z - P[13]) / P[5];
-            const double dx = vx - V[12], dy = vy - V[13], dz = z - V[14];
-            Acc& a = cells[static_cast<size_t>(y / 4) * cw + x / 4];
-            a.s[0] += V[0] * dx + V[1] * dy + V[2] * dz;
-            a.s[1] += V[4] * dx + V[5] * dy + V[6] * dz;
-            a.s[2] += V[8] * dx + V[9] * dy + V[10] * dz;
-            ++a.n;
-        }
-    }
-    struct Cl { double s[3]; unsigned n; };
-    Cl cl[16];
-    int ncl = 0;
-    for (const Acc& a : cells) {
-        if (a.n < 2) continue;
-        const double c[3] = {a.s[0] / a.n, a.s[1] / a.n, a.s[2] / a.n};
-        int found = -1;
-        for (int i = 0; i < ncl; ++i) {
-            const double dx = cl[i].s[0] / cl[i].n - c[0], dy = cl[i].s[1] / cl[i].n - c[1], dz = cl[i].s[2] / cl[i].n - c[2];
-            if (dx * dx + dy * dy + dz * dz < 9.0) { found = i; break; }
-        }
-        if (found < 0) {
-            if (ncl >= 16) continue;
-            found = ncl++;
-            cl[found] = Cl{{0.0, 0.0, 0.0}, 0};
-        }
-        for (int k = 0; k < 3; ++k) cl[found].s[k] += a.s[k];
-        cl[found].n += a.n;
-    }
-    int n = 0;
-    for (int i = 0; i < ncl; ++i) {
-        if (cl[i].n < 3) continue;
-        PlDet d;
-        for (int k = 0; k < 3; ++k) d.rel[k] = static_cast<float>(cl[i].s[k] / cl[i].n);
-        d.pix = cl[i].n;
-        // keep the maxOut nearest
-        int at = n;
-        const float dist = d.rel[0] * d.rel[0] + d.rel[1] * d.rel[1] + d.rel[2] * d.rel[2];
-        while (at > 0 && out[at - 1].rel[0] * out[at - 1].rel[0] + out[at - 1].rel[1] * out[at - 1].rel[1] + out[at - 1].rel[2] * out[at - 1].rel[2] > dist) --at;
-        if (at >= maxOut) continue;
-        const int last = n < maxOut ? n : maxOut - 1;
-        for (int j = last; j > at; --j) out[j] = out[j - 1];
-        out[at] = d;
-        if (n < maxOut) ++n;
-    }
-    return n;
-}
-
-void plMerge(State& st, const PlDet* det, int n, const float cam[3]) {
-    PointLights& pl = st.pl;
-    for (int i = 0; i < n; ++i) {
-        const float a[3] = {det[i].rel[0] + cam[0], det[i].rel[1] + cam[1], det[i].rel[2] + cam[2]};
-        int slot = -1;
-        for (int j = 0; j < kMaxLights; ++j) {
-            if (!pl.l[j].used) continue;
-            const float dx = pl.l[j].abs[0] - a[0], dy = pl.l[j].abs[1] - a[1], dz = pl.l[j].abs[2] - a[2];
-            if (dx * dx + dy * dy + dz * dz < 4.0f) { slot = j; break; }
-        }
-        if (slot < 0) {
-            unsigned oldest = 0xFFFFFFFFu;
-            for (int j = 0; j < kMaxLights; ++j) {
-                if (!pl.l[j].used) { slot = j; break; }
-                if (pl.l[j].seen < oldest) { oldest = pl.l[j].seen; slot = j; }
-            }
-            pl.l[slot].used = true;
-            for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] = a[k];
-        } else {
-            for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] += (a[k] - pl.l[slot].abs[k]) * 0.5f;
-        }
-        pl.l[slot].seen = st.frame;
-    }
-    pl.orderFrame = 0xFFFFFFFFu;
-}
-
-bool plRefreshView(State& st, const Units* units, GLuint program) {
-    PointLights& pl = st.pl;
-    if (units->camLoc >= 0 && pl.camFrame != st.frame) {
-        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        real.GetUniformfv(program, units->camLoc, c);
-        pl.camAbs[0] = c[0]; pl.camAbs[1] = c[1]; pl.camAbs[2] = c[2];
-        pl.camFrame = st.frame;
-        pl.camOk = true;
-        pl.orderFrame = 0xFFFFFFFFu;
-    }
-    if (pl.orderFrame == st.frame) return pl.count > 0;
-    pl.orderFrame = st.frame;
-    pl.count = 0;
-    float dist[kMaxLights];
-    for (int i = 0; i < kMaxLights; ++i) {
-        if (!pl.l[i].used || st.frame - pl.l[i].seen > kLightKeep) continue;
-        float r[3];
-        float d = 0.0f;
-        for (int k = 0; k < 3; ++k) { r[k] = pl.l[i].abs[k] - pl.camAbs[k]; d += r[k] * r[k]; }
-        int at = pl.count;
-        while (at > 0 && dist[at - 1] > d) { dist[at] = dist[at - 1]; pl.order[at] = pl.order[at - 1]; for (int k = 0; k < 3; ++k) pl.rel[at][k] = pl.rel[at - 1][k]; --at; }
-        dist[at] = d;
-        pl.order[at] = i;
-        for (int k = 0; k < 3; ++k) pl.rel[at][k] = r[k];
-        ++pl.count;
-    }
-    return pl.count > 0;
-}
-
-void plUniforms(State& st, GLuint program, const Units* units) {
-    if (units->lightLoc[0] < 0 || units->lightFrame == st.frame) return;
-    units->lightFrame = st.frame;
-    plRefreshView(st, units, program);
-    const PointLights& pl = st.pl;
-    for (int i = 0; i < kMaxLights; ++i) {
-        if (units->lightLoc[i] < 0) continue;
-        if (i < pl.count) real.Uniform4f(units->lightLoc[i], pl.rel[i][0], pl.rel[i][1], pl.rel[i][2], kLightRadius);
-        else real.Uniform4f(units->lightLoc[i], 0.0f, 0.0f, 0.0f, 0.0f);
-    }
-}
-
-template <class Redraw>
-void castScan(const Bind& bind, Redraw&& redraw) {
-    State& st = state();
-    if (!st.pl.wanted || st.pl.noPbo || st.frame % kScanInterval != 0 || st.pl.pending) return;
-    if (!real.GenBuffers || !real.BindBuffer || !real.BufferData || !real.ReadPixels || !real.MapBufferRange || !real.UnmapBuffer) {
-        st.pl.noPbo = true;
-        logf("POINT PBO functions missing, light scan is off");
-        return;
-    }
-    castInto(bind, redraw, st.pl.scan, 4, 2.0f, true);
-}
-
-void plIssueRead(State& st) {
-    PointLights& pl = st.pl;
-    pl.scanDrawn = false;
-    if (pl.pending || pl.noPbo || !pl.scan.created || pl.scan.failed) return;
-    const long bytes = static_cast<long>(pl.scanW) * pl.scanH * 4;
-    GLint readFbo = 0, packBuf = 0;
-    real.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
-    real.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuf);
-    while (real.GetError() != 0) {}
-    if (!pl.pbo) real.GenBuffers(1, &pl.pbo);
-    real.BindBuffer(GL_PIXEL_PACK_BUFFER, pl.pbo);
-    if (bytes != pl.pboBytes) {
-        real.BufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
-        pl.pboBytes = bytes;
-    }
-    real.BindFramebuffer(GL_READ_FRAMEBUFFER, pl.scan.fbo[pl.scan.write]);
-    real.ReadPixels(0, 0, pl.scanW, pl.scanH, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    real.BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFbo));
-    real.BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(packBuf));
-    if (real.GetError() != 0) {
-        while (real.GetError() != 0) {}
-        pl.noPbo = true;
-        logf("POINT scan readback failed, light scan is off");
-        return;
-    }
-    pl.pending = true;
-    pl.pendingFrame = st.frame;
-    pl.pendW = pl.scanW;
-    pl.pendH = pl.scanH;
-    pl.pendMat = pl.scanMat;
-    std::memcpy(pl.pendP, pl.scanP, sizeof(pl.pendP));
-    std::memcpy(pl.pendV, pl.scanV, sizeof(pl.pendV));
-    std::memcpy(pl.pendCam, pl.scanCam, sizeof(pl.pendCam));
-}
-
-void plProcess(State& st) {
-    PointLights& pl = st.pl;
-    pl.pending = false;
-    GLint packBuf = 0;
-    real.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuf);
-    real.BindBuffer(GL_PIXEL_PACK_BUFFER, pl.pbo);
-    const void* ptr = real.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, pl.pboBytes, GL_MAP_READ_BIT);
-    if (ptr && pl.pendMat) {
-        PlDet det[kMaxLights];
-        const int n = plDetect(static_cast<const unsigned char*>(ptr), pl.pendW, pl.pendH, pl.pendP, pl.pendV, det, kMaxLights);
-        plMerge(st, det, n, pl.pendCam);
-        ++pl.detections;
-        if (pl.logs < 40 && (n > 0 || pl.detections % 40 == 1)) {
-            ++pl.logs;
-            logf("LIGHT frame=%u scan=%dx%d found=%d camOk=%d cam=(%.1f,%.1f,%.1f)", st.frame, pl.pendW, pl.pendH, n, pl.camOk ? 1 : 0, pl.pendCam[0], pl.pendCam[1], pl.pendCam[2]);
-            for (int i = 0; i < n; ++i) logf("LIGHT   #%d rel=(%.2f,%.2f,%.2f) pixels=%u", i, det[i].rel[0], det[i].rel[1], det[i].rel[2], det[i].pix);
-        }
-    } else if (!ptr) {
-        pl.noPbo = true;
-        logf("POINT MapBufferRange failed, light scan is off");
-    }
-    if (ptr) real.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
-    real.BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(packBuf));
-    while (real.GetError() != 0) {}
-}
-
-bool ensurePoint(State& st) {
-    PointLights& pl = st.pl;
-    if (pl.created) return true;
-    if (pl.failed) return false;
-    Saved saved{};
-    save(saved);
-    while (real.GetError() != 0) {}
-    bool ok = true;
-    const int w = 3 * kPointRes, h = 2 * kPtLights * kPointRes;
-    for (int i = 0; i < 2 && ok; ++i) {
-        real.GenTextures(1, &pl.tex[i]);
-        real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
-        real.BindTexture(GL_TEXTURE_2D, pl.tex[i]);
-        real.TexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, w, h);
-        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
-        real.GenFramebuffers(1, &pl.fbo[i]);
-        real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, pl.fbo[i]);
-        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, pl.tex[i], 0);
-        const GLenum none = GL_NONE;
-        real.DrawBuffers(1, &none);
-        real.ReadBuffer(GL_NONE);
-        ok = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    }
-    restore(saved);
-    if (real.GetError() != 0) ok = false;
-    while (real.GetError() != 0) {}
-    if (!ok) {
-        pl.failed = true;
-        logf("POINT shadow atlas %dx%d could not be created, point shadows are off", w, h);
-        return false;
-    }
-    pl.created = true;
-    logf("POINT shadow atlas created: %dx%d tex=%u,%u", w, h, pl.tex[0], pl.tex[1]);
-    return true;
-}
-
-bool chunkOrigin(const Units* units, GLuint program, float& x, float& y, float& z) {
-    if (units->modelLoc < 0) return false;
-    float m[16];
-    real.GetUniformfv(program, units->modelLoc, m);
-    const float eps = 0.01f;
-    if (std::fabs(m[0] - 1.0f) > eps || std::fabs(m[5] - 1.0f) > eps || std::fabs(m[10] - 1.0f) > eps) return false;
-    const bool zeroA = std::fabs(m[3]) < eps && std::fabs(m[7]) < eps && std::fabs(m[11]) < eps;
-    const bool zeroB = std::fabs(m[12]) < eps && std::fabs(m[13]) < eps && std::fabs(m[14]) < eps;
-    if (zeroA) { x = m[12]; y = m[13]; z = m[14]; return true; }
-    if (zeroB) { x = m[3]; y = m[7]; z = m[11]; return true; }
-    return false;
-}
-
-// true if a 16 block chunk at (centre - light = p) cannot reach the face's 90 degree pyramid or the light radius
-bool plFaceCulls(const float p[3], int face) {
-    const float R = 14.0f;
-    const float len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
-    const float reach = kLightRadius + R;
-    if (len2 > reach * reach) return true;
-    const int k = face / 2;
-    const float sgn = (face % 2 == 0) ? 1.0f : -1.0f;
-    const float m = sgn * p[k];
-    for (int j = 0; j < 3; ++j) {
-        if (j == k) continue;
-        if (m - p[j] < -R * 1.4143f || m + p[j] < -R * 1.4143f) return true;
-    }
-    return false;
-}
-
-template <class Redraw>
-void castPoint(const Bind& bind, bool instanced, Redraw&& redraw) {
-    if (bind.program <= 0 || instanced) return;
-    State& st = state();
-    const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
-    if (units->ptPassLoc < 0) return;
-    PointLights& pl = st.pl;
-    if (pl.failed || !real.ClearDepthf) return;
-    if (!plRefreshView(st, units, static_cast<GLuint>(bind.program))) return;
-    if (!ensurePoint(st)) return;
-    GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};
-    real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
-    for (int i = 0; i < 2; ++i) if (drawFbo == static_cast<GLint>(pl.fbo[i])) return;
-    const int lights = pl.count < kPtLights ? pl.count : kPtLights;
-    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-    const bool haveOrigin = chunkOrigin(units, static_cast<GLuint>(bind.program), ox, oy, oz);
-    bool any = false;
-    bool faces[kPtLights][6];
-    for (int li = 0; li < lights; ++li) {
-        for (int f = 0; f < 6; ++f) {
-            bool cull = false;
-            if (haveOrigin) {
-                const float p[3] = {ox + 8.0f - pl.rel[li][0], oy + 8.0f - pl.rel[li][1], oz + 8.0f - pl.rel[li][2]};
-                cull = plFaceCulls(p, f);
-            }
-            faces[li][f] = !cull;
-            if (cull) ++pl.culled; else any = true;
-        }
-    }
-    if (!any) return;
-    real.GetIntegerv(GL_VIEWPORT, viewport);
-    GLint depthFunc = 0, depthMask = 0;
-    real.GetIntegerv(GL_DEPTH_FUNC, &depthFunc);
-    real.GetIntegerv(GL_DEPTH_WRITEMASK, &depthMask);
-    const GLboolean scissor = real.IsEnabled(GL_SCISSOR_TEST), discard = real.IsEnabled(GL_RASTERIZER_DISCARD);
-    const GLboolean depthTest = real.IsEnabled(GL_DEPTH_TEST), polyOffset = real.IsEnabled(GL_POLYGON_OFFSET_FILL);
-    GLint scissorBox[4] = {0, 0, 0, 0};
-    if (scissor && real.Scissor) real.GetIntegerv(GL_SCISSOR_BOX, scissorBox);
-    if (discard) real.Disable(GL_RASTERIZER_DISCARD);
-    if (!depthTest) real.Enable(GL_DEPTH_TEST);
-    if (static_cast<GLenum>(depthFunc) != GL_LESS) real.DepthFunc(GL_LESS);
-    if (!depthMask) real.DepthMask(1);
-    if (!polyOffset) real.Enable(GL_POLYGON_OFFSET_FILL);
-    real.PolygonOffset(kShadowPolySlope, kShadowPolyUnits);
-    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, pl.fbo[pl.write]);
-    if (pl.clearedFrame != st.frame) {
-        pl.clearedFrame = st.frame;
-        float clearDepth = 1.0f;
-        real.GetFloatv(GL_DEPTH_CLEAR_VALUE, &clearDepth);
-        if (scissor) real.Disable(GL_SCISSOR_TEST);
-        real.ClearDepthf(1.0f);
-        real.Clear(GL_DEPTH_BUFFER_BIT);
-        real.ClearDepthf(clearDepth);
-        if (scissor) real.Enable(GL_SCISSOR_TEST);
-    }
-    if (real.Scissor && !scissor) real.Enable(GL_SCISSOR_TEST);
-    for (int li = 0; li < lights; ++li) {
-        for (int f = 0; f < 6; ++f) {
-            if (!faces[li][f]) continue;
-            const int tx = (f % 3) * kPointRes, ty = (li * 2 + f / 3) * kPointRes;
-            real.Viewport(tx, ty, kPointRes, kPointRes);
-            if (real.Scissor) real.Scissor(tx, ty, kPointRes, kPointRes);
-            real.Uniform4f(units->ptPassLoc, static_cast<float>(f + 1), static_cast<float>(li), static_cast<float>(kPointRes), kLightRadius);
-            redraw();
-            ++pl.casts;
-        }
-    }
-    real.Uniform4f(units->ptPassLoc, 0.0f, 0.0f, 0.0f, 0.0f);
-    if (real.Scissor && !scissor) real.Disable(GL_SCISSOR_TEST);
-    if (scissor && real.Scissor) real.Scissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
-    if (!polyOffset) real.Disable(GL_POLYGON_OFFSET_FILL);
-    if (!depthMask) real.DepthMask(0);
-    if (static_cast<GLenum>(depthFunc) != GL_LESS) real.DepthFunc(static_cast<GLenum>(depthFunc));
-    if (!depthTest) real.Disable(GL_DEPTH_TEST);
-    if (discard) real.Enable(GL_RASTERIZER_DISCARD);
-    real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
-    if (pl.logs < 40 && pl.casts > 0 && pl.casts <= 12) {
-        ++pl.logs;
-        logf("POINT shadow frame=%u lights=%d program=%d casts=%u culled=%u first light rel=(%.1f,%.1f,%.1f)", st.frame, lights, bind.program, pl.casts, pl.culled, pl.rel[0][0], pl.rel[0][1], pl.rel[0][2]);
-    }
-}
-
-void plEndFrame(State& st) {
-    PointLights& pl = st.pl;
-    if (pl.scanDrawn) plIssueRead(st);
-    if (pl.pending && st.frame >= pl.pendingFrame + 2) plProcess(st);
-    if (pl.created) {
-        if (pl.clearedFrame == st.frame) {
-            pl.write ^= 1;
-            pl.readValid = true;
-            pl.noWrite = 0;
-        } else if (++pl.noWrite >= kPrevStaleFrames) {
-            pl.readValid = false;
-        }
-    }
 }
 
 template <class Redraw>
@@ -2068,7 +1594,6 @@ void onContextChanged(State& st, void* ctx) {
     ++st.epoch;
     st.sh = Shadow{};
     st.data = DataTarget{};
-    st.pl = PointLights{};
     st.black = 0;
     for (int k = 0; k < kKinds; ++k) { st.lastCaptureSlot[k] = st.prevSlot[k] = -1; st.noCapture[k] = st.noAny[k] = 0; st.regular[k] = false; st.lateNeed[k] = 0; }
     st.worldDraws = st.worldPrev[0] = st.worldPrev[1] = 0;
@@ -2134,7 +1659,7 @@ void syncFrame(State& st) {
 // The mod then takes the copy itself, in the frame's last switch from a program that uses our buffers (terrain, entities, hand) to one that does not
 // (UI, ...). The number of such draws is learned from the two frames before, so the copy is the finished 3D scene.
 bool isWorldUnits(const Units& u) {
-    return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0 || u.dataPassLoc >= 0 || u.dataSampler >= 0 || u.lightLoc[0] >= 0 || u.ptPassLoc >= 0 || u.ptSampler >= 0;
+    return u.shadowResLoc >= 0 || u.shadowSampler >= 0 || u.cullLoc >= 0 || u.unit[0] >= 0 || u.unit[1] >= 0 || u.prevSampler >= 0 || u.prevDepthSampler >= 0 || u.dataPassLoc >= 0 || u.dataSampler >= 0;
 }
 
 void lateCapture(State& st, bool atClear) {
@@ -2189,8 +1714,6 @@ void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void* ind
     resolve(kDrawElements, real.DrawElements)(mode, count, type, indices);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     if (count > 0) castData(bind, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
-    if (count > 0) castScan(bind, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
-    if (count > 0) castPoint(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     unbindBuffers(bind);
 }
 void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
@@ -2198,8 +1721,6 @@ void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
     resolve(kDrawArrays, real.DrawArrays)(mode, first, count);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     if (count > 0) castData(bind, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
-    if (count > 0) castScan(bind, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
-    if (count > 0) castPoint(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     unbindBuffers(bind);
 }
 void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) {
@@ -2207,8 +1728,6 @@ void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const 
     resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
-    if (count > 0 && instances > 0) castScan(bind, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
-    if (count > 0 && instances > 0) castPoint(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     unbindBuffers(bind);
 }
 void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
@@ -2216,8 +1735,6 @@ void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei 
     resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
-    if (count > 0 && instances > 0) castScan(bind, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
-    if (count > 0 && instances > 0) castPoint(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     unbindBuffers(bind);
 }
 
@@ -2316,9 +1833,7 @@ void renderbufferStorageMultisampleDetour(GLenum target, GLsizei samples, GLenum
     if (auto f = resolve(kRenderbufferStorageMultisample, real.RenderbufferStorageMultisample)) f(target, samples, format, width, height);
 }
 
-void plEndFrame(State& st);
 void endFrame(State& st) {
-    plEndFrame(st);
     for (int k = 0; k < kKinds; ++k) {
         if (st.lastCaptureSlot[k] >= 0) {
             st.prevSlot[k] = st.lastCaptureSlot[k];
@@ -2659,12 +2174,6 @@ bool installGlHooks() {
     if (!real.Disablei) real.Disablei = reinterpret_cast<decltype(real.Disablei)>(::dlsym(gles, "glDisableiEXT"));
     if (!real.IsEnabledi) real.IsEnabledi = reinterpret_cast<decltype(real.IsEnabledi)>(::dlsym(gles, "glIsEnablediEXT"));
     real.DepthRangef = reinterpret_cast<decltype(real.DepthRangef)>(::dlsym(gles, "glDepthRangef"));
-    real.GenBuffers = reinterpret_cast<decltype(real.GenBuffers)>(::dlsym(gles, "glGenBuffers"));
-    real.BindBuffer = reinterpret_cast<decltype(real.BindBuffer)>(::dlsym(gles, "glBindBuffer"));
-    real.BufferData = reinterpret_cast<decltype(real.BufferData)>(::dlsym(gles, "glBufferData"));
-    real.ReadPixels = reinterpret_cast<decltype(real.ReadPixels)>(::dlsym(gles, "glReadPixels"));
-    real.MapBufferRange = reinterpret_cast<decltype(real.MapBufferRange)>(::dlsym(gles, "glMapBufferRange"));
-    real.UnmapBuffer = reinterpret_cast<decltype(real.UnmapBuffer)>(::dlsym(gles, "glUnmapBuffer"));
     if (!complete) return false;
 
     gGetCurrentContext = reinterpret_cast<void* (*)()>(::dlsym(RTLD_DEFAULT, "eglGetCurrentContext"));

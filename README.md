@@ -10,7 +10,6 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
 - `s_PrevSceneDepthBuffer`: last frame's `s_SceneDepthBuffer` copy (same rules as `s_PrevScreenBuffer`; something must declare `s_SceneDepthBuffer` for it to be filled)
 - `DataPass` (`vec4`) / `s_PrevDataBuffer`: redraw a program into a mod owned half resolution target and read it next frame (see Data pass)
-- `PointLight0..3` (`vec4`), `PointShadowPass` (`vec4`), `s_PointShadow` (v1.6.0, experimental): positions of nearby light sources found by the mod and a shadow atlas for them (see Point lights)
 - `PrevViewProj` (`mat4`): last frame's `u_viewProj`, set by the mod right before each draw of a program that declares it (for reprojecting the previous-frame buffers)
 - `s_ExtraBuffer` (experimental, v1.3.0): a screen-sized RGBA8 render target next to the game's colour output (see "Extra render target")
 - Every buffer is only copied or drawn when a shader actually uses it
@@ -87,19 +86,6 @@ if (DataPass.x > 0.5) { gl_FragColor = vec4(emissive, 0.0, 0.0, 1.0); return; }
 - Only draws into the default framebuffer with a viewport of at least 64x64 are redrawn. Blending is off, the game's depth state is kept, the viewport (and scissor box) is halved.
 - The target is double buffered: `s_PrevDataBuffer` always shows the previous completed frame. If nothing was redrawn for 4 frames (menus, another world) it reads black again.
 - The geometry of such programs is drawn twice, so declare `DataPass` only on the programs that need it. If the target cannot be created the feature turns itself off (`DATA target ... could not be created` in the log); `DATA program=... DataPass loc=...` and `DATA frame=...` lines show what it found.
-
-## Point lights (v1.6.0, experimental)
-
-Opt-in: nothing happens unless a program declares `PointLight0`, `PointShadowPass` or `s_PointShadow`. The program must also declare `DataPass`, `CameraPosition`, `u_proj` and `u_view` (the mod needs them to unproject the scan).
-
-**Scan.** Every 6 frames the `DataPass` program is redrawn into a quarter resolution target with `DataPass.x = 2`. The shader writes, for light sources, `rgb` = clip `w` packed as 24 bit over 0..256 blocks and `a = 1`; everything else `a = 0`. The pixels are read back asynchronously through a pixel pack buffer (result is processed 2 frames later), unprojected, clustered (3 blocks), and the nearest 4 become `PointLight0..3`. Lights stay for 150 frames after they were last seen.
-
-**Uniforms.** `PointLight0..3` = `xyz` position relative to the camera, `w` = radius (14 blocks); unused lights are all zero.
-
-**Shadows.** The program is redrawn per light (the nearest 2) and per cube face into a 3x2 tile atlas (`192` px tiles, one pair of rows per light, tile `(face % 3, light * 2 + face / 3)`), depth only, with `PointShadowPass = (face + 1, light, tileRes, radius)`. Face order 1..6 = +X, -X, +Y, -Y, +Z, -Z. The shader's vertex stage has to put the geometry into that face's frustum around `PointLight{light}`; `PointShadowPass.x = 0` outside the pass. `s_PointShadow` shows the last finished frame. Chunks that cannot reach a face (distance, pyramid) are skipped when `u_model` is a plain translation.
-
-- Costs extra geometry replays; keep it on only for terrain. Log lines: `POINT ...`, `LIGHT frame=... found=...`.
-- If a pixel pack buffer, depth texture or the atlas cannot be created the feature turns itself off.
 
 ## Shadows
 
