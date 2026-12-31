@@ -338,6 +338,7 @@ struct Track {
 constexpr int kMaxLights = 4, kPtLights = 2;
 constexpr unsigned kScanInterval = 6, kLightKeep = 150;
 constexpr float kLightRadius = 14.0f;
+constexpr float kPtDayCos = 0.15f;   // point light shadows only while cos(2*pi*GameTimeOfDay) is below this (sun low or gone)
 constexpr int kPointRes = 192;
 struct PointLights {
     struct L { float abs[3] = {0.0f, 0.0f, 0.0f}; unsigned seen = 0; bool used = false; };
@@ -369,6 +370,8 @@ struct PointLights {
     bool created = false, failed = false, readValid = false;
     unsigned clearedFrame = 0xFFFFFFFFu, noWrite = 0;
     unsigned logs = 0, casts = 0, culled = 0, detections = 0;
+    unsigned dayFrame = 0xFFFFFFFFu;
+    bool day = false;
 };
 struct State {
     void* ctx = nullptr;
@@ -1649,6 +1652,15 @@ void castPoint(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (units->ptPassLoc < 0) return;
     PointLights& pl = st.pl;
     if (pl.failed || !real.ClearDepthf) return;
+    if (units->timeLoc >= 0 && real.GetUniformfv) {
+        if (pl.dayFrame != st.frame) {
+            float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            real.GetUniformfv(static_cast<GLuint>(bind.program), units->timeLoc, t);
+            pl.dayFrame = st.frame;
+            pl.day = std::cos(6.28318530718f * (t[0] - std::floor(t[0]))) > kPtDayCos;
+        }
+        if (pl.day) return;
+    }
     if (!plRefreshView(st, units, static_cast<GLuint>(bind.program))) return;
     if (!ensurePoint(st)) return;
     GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};

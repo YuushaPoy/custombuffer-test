@@ -48,7 +48,7 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==15){ if(!strcmp(n,"PrevViewProj")) return 550; if(!strcmp(n,"u_viewProj")) return 551; if(!strcmp(n,"s_PrevSceneDepthBuffer")) return 552; return -1; }   // prev depth + PrevViewProj receiver
   if(p==18){ if(!strcmp(n,"PrevViewProj")) return 570; if(!strcmp(n,"u_proj")) return 571; if(!strcmp(n,"u_view")) return 572; return -1; }   // no u_viewProj: proj * view
   if(p==20){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // DataPass writer + prev data reader
-  if(p==22){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"PointLight0")) return 600; if(!strcmp(n,"PointLight1")) return 601; if(!strcmp(n,"PointLight2")) return 602; if(!strcmp(n,"PointLight3")) return 603; if(!strcmp(n,"PointShadowPass")) return 604; if(!strcmp(n,"s_PointShadow")) return 605; if(!strcmp(n,"CameraPosition")) return 606; if(!strcmp(n,"u_proj")) return 611; if(!strcmp(n,"u_view")) return 612; if(!strcmp(n,"u_model")) return 533; return -1; }   // point light consumer
+  if(p==22){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"PointLight0")) return 600; if(!strcmp(n,"PointLight1")) return 601; if(!strcmp(n,"PointLight2")) return 602; if(!strcmp(n,"PointLight3")) return 603; if(!strcmp(n,"PointShadowPass")) return 604; if(!strcmp(n,"s_PointShadow")) return 605; if(!strcmp(n,"CameraPosition")) return 606; if(!strcmp(n,"u_proj")) return 611; if(!strcmp(n,"u_view")) return 612; if(!strcmp(n,"u_model")) return 533; if(!strcmp(n,"GameTimeOfDay")) return 532; return -1; }   // point light consumer
   if(p==21){ if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // reader only
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
@@ -449,7 +449,7 @@ int main(){
 
   // point lights: scan -> PBO -> detected light -> uniforms and per face shadow replays
   { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=0; fake::readFbo=0; fake::active=0; gGetCurrentSurface=nullptr;
-    State& st=state(); fake::bound[11]=44; fake::dataPassVal=0; fake::ptPassX=0;
+    State& st=state(); fake::bound[11]=44; fake::dataPassVal=0; fake::ptPassX=0; fake::timeOfDay=0.5f;   // midnight
     fake::vp[0]=0; fake::vp[1]=0; fake::vp[2]=2400; fake::vp[3]=1200;
     auto nextFrame4=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
     for(int i=0;i<kScanInterval*2 && (state().frame%kScanInterval)!=0;i++) nextFrame4();
@@ -475,11 +475,21 @@ int main(){
     CHECK(fake::ptVp[0][0]==0 && fake::ptVp[1][0]==kPointRes && fake::ptVp[2][0]==2*kPointRes && fake::ptVp[3][1]==kPointRes);   // 3 x 2 tiles per light
     fake::ptDraws=0; fake::modelM[12]=500; fake::modelM[13]=0; fake::modelM[14]=500; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::ptDraws==0);
+    // day / night: no point light shadows while the sun is up, they are back at dusk
+    fake::modelM[12]=-8; fake::modelM[13]=-8; fake::modelM[14]=-18;
+    fake::timeOfDay=0.0f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);   // noon
+    fake::timeOfDay=0.2f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);   // sun still high
+    fake::timeOfDay=0.24f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==6);  // sun at the horizon
+    fake::timeOfDay=0.5f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==6);   // midnight
+    fake::timeOfDay=0.0f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);
+    for(unsigned i=0;i<kPrevStaleFrames+1;i++) nextFrame4();
+    CHECK(!st.pl.readValid);                                                                                      // the atlas is dropped while it is not written
+    fake::timeOfDay=0.5f;
     // lights expire when they were not seen for a while
     for(unsigned i=0;i<kLightKeep+2;i++) nextFrame4();
     fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(st.pl.count==0 && fake::lightU[0][3]==0.0f);
-    state().pl=PointLights{};
+    state().pl=PointLights{}; fake::timeOfDay=0.0f;
     std::printf("point light checks done\n"); }
 
   // frame counter is global: a swap on another thread must advance this thread's frame

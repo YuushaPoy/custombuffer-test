@@ -86,6 +86,7 @@ Opt-in: nothing happens unless a program declares `PointLight0`, `PointShadowPas
 
 **Shadows.** The program is redrawn per light (the nearest 2) and per cube face into a 3x2 tile atlas (`192` px tiles, one pair of rows per light, tile `(face % 3, light * 2 + face / 3)`), depth only, with `PointShadowPass = (face + 1, light, tileRes, radius)`. Face order 1..6 = +X, -X, +Y, -Y, +Z, -Z. The shader's vertex stage has to put the geometry into that face's frustum around `PointLight{light}`; `PointShadowPass.x = 0` outside the pass. `s_PointShadow` shows the last finished frame. Chunks that cannot reach a face (distance, pyramid) are skipped when `u_model` is a plain translation.
 
+- Night only: if the program also declares `GameTimeOfDay` the shadow replays only run while `cos(2*pi*GameTimeOfDay.x) < 0.15` (sun low or gone, the same clock the sun shadow uses). During the day nothing is replayed and `s_PointShadow` is dropped after a few frames (black), so the shader should not read it then. Programs without `GameTimeOfDay` are not gated. The scan and `PointLight0..3` are not gated.
 - Costs extra geometry replays; keep it on only for terrain. Log lines: `POINT ...`, `LIGHT frame=... found=...`.
 - If a pixel pack buffer, depth texture or the atlas cannot be created the feature turns itself off.
 
