@@ -10,6 +10,7 @@ An open-source native mod for Minecraft Bedrock on Android, made for [LeviLaunch
 - `s_PrevScreenBuffer`: last frame's `s_ScreenBuffer` copy (never triggers a copy itself; for passes that draw before the ScreenBuffer is taken, such as opaque and alpha-tested terrain)
 - `s_PrevSceneDepthBuffer`: last frame's `s_SceneDepthBuffer` copy (same rules as `s_PrevScreenBuffer`; something must declare `s_SceneDepthBuffer` for it to be filled)
 - `DataPass` (`vec4`) / `s_PrevDataBuffer`: redraw a program into a mod owned half resolution target and read it next frame (see Data pass)
+- `EnvPass` (`vec4`) / `s_EnvBuffer`: a 512x256 equirectangular panorama the shader fills once per frame, remembering what the camera has seen (see Env pass)
 - `PrevViewProj` (`mat4`): last frame's `u_viewProj`, set by the mod right before each draw of a program that declares it (for reprojecting the previous-frame buffers)
 - `s_ExtraBuffer` (experimental, v1.3.0): a screen-sized RGBA8 render target next to the game's colour output (see "Extra render target")
 - Every buffer is only copied or drawn when a shader actually uses it
@@ -86,6 +87,21 @@ if (DataPass.x > 0.5) { gl_FragColor = vec4(emissive, 0.0, 0.0, 1.0); return; }
 - Only draws into the default framebuffer with a viewport of at least 64x64 are redrawn. Blending is off, the game's depth state is kept, the viewport (and scissor box) is halved.
 - The target is double buffered: `s_PrevDataBuffer` always shows the previous completed frame. If nothing was redrawn for 4 frames (menus, another world) it reads black again.
 - The geometry of such programs is drawn twice, so declare `DataPass` only on the programs that need it. If the target cannot be created the feature turns itself off (`DATA target ... could not be created` in the log); `DATA program=... DataPass loc=...` and `DATA frame=...` lines show what it found.
+
+## Env pass (v1.7.0)
+
+A program that declares `uniform vec4 EnvPass;` is redrawn ONCE per frame into a mod owned 512x256 RGBA8 target (double buffered, cleared when it starts and after 4 idle frames). During that redraw `EnvPass = (1, 512, 256, 0)`: the vertex shader must output a full-screen quad (a sky quad such as the sun/moon billboard works, its corners are normalised to +-1) and the fragment shader writes one panorama texel, usually by projecting the texel's direction with `PrevViewProj` into `s_PrevScreenBuffer` and keeping the old texel (`s_EnvBuffer`) when the direction is off screen. `EnvPass.x` is 0 again afterwards.
+
+```glsl
+uniform vec4 EnvPass;
+uniform mat4 PrevViewProj;
+SAMPLER2D(s_PrevScreenBuffer, 8);
+SAMPLER2D(s_EnvBuffer, 11);   // last finished panorama, transparent black until something was written
+```
+
+- Programs that declare `s_EnvBuffer` get the panorama of the previous frame. A program that declares `EnvPass` should also declare `PrevViewProj` (the mod sets it even when the program has no `u_viewProj`).
+- Only draws into the default framebuffer with a viewport of at least 64x64 are redrawn; blending, depth, cull, stencil and scissor are switched off during the redraw and put back after it.
+- If the target cannot be created the feature turns itself off (`ENV panorama ... could not be created`); `ENV program=...` and `ENV frame=...` lines show what it found.
 
 ## Shadows
 

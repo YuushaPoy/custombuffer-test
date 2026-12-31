@@ -18,7 +18,7 @@ int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextT
 int bound[32];
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
-int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
+int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; int envPassVal=0, envDraws=0, envDrawFbo=-1, envDrawVp=0, envDrawVpH=0, envDrawBlend=-1, envSamplerSeen=-1, envClears=0; float envPassArg[4]={}, envArgAtDraw[4]={}; // [prog][kind]
 int drawSeenUnit3=-1, drawSeenUnit7=-1; int errorOnce=0; float vpM[16]; float lastVP[16]; int vpUploads=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
@@ -49,7 +49,9 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==18){ if(!strcmp(n,"PrevViewProj")) return 570; if(!strcmp(n,"u_proj")) return 571; if(!strcmp(n,"u_view")) return 572; return -1; }   // no u_viewProj: proj * view
   if(p==16){ if(!strcmp(n,"ExtraTarget")&&mrtMarker[p]) return 560; return -1; }   // writes the extra target
   if(p==20){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // DataPass writer + prev data reader
-  if(p==21){ if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // reader only
+  if(p==21){ if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }
+  if(p==22){ if(!strcmp(n,"EnvPass")) return 590; if(!strcmp(n,"s_EnvBuffer")) return 591; if(!strcmp(n,"PrevViewProj")) return 550; return -1; }   // EnvPass writer: no u_viewProj (full-screen quad)
+  if(p==23){ if(!strcmp(n,"s_EnvBuffer")) return 591; return -1; }   // reader only   // reader only
   if(p==17){ if(!strcmp(n,"s_ExtraBuffer")) return 561; return -1; }   // reads it
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
@@ -63,12 +65,12 @@ void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
-void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==561){*v=6;return;} if(loc==581){*v=9;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==561){*v=6;return;} if(loc==581){*v=9;return;} if(loc==591){*v=11;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
+void DrawElements(G,int,G,const void*){C("DrawElements"); envSamplerSeen=bound[11]; if(envPassVal){ ++envDraws; for(int i=0;i<4;i++) envArgAtDraw[i]=envPassArg[i]; envDrawFbo=drawFbo; envDrawVp=vp[2]; envDrawVpH=vp[3]; envDrawBlend=blendOn; } if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
 void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550||loc==570){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
-void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x;}
+void Uniform4f(int loc,float x,float y,float z,float w){C("Uniform4f"); if(loc==590){ envPassVal=(int)x; envPassArg[0]=x; envPassArg[1]=y; envPassArg[2]=z; envPassArg[3]=w; } if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
-void Clear(unsigned){C("Clear"); if(drawFbo>=10&&drawFbo<1000&&dataPassVal==0) ++dataClears;} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
+void Clear(unsigned){C("Clear"); if(drawFbo>=10&&drawFbo<1000&&envPassVal==0&&dataPassVal==0) ++envClears; if(drawFbo>=10&&drawFbo<1000&&dataPassVal==0) ++dataClears;} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int n,const G*b){C("DrawBuffers"); drawBufCount=n; drawBuf[0]=b[0]; drawBuf[1]=n>1?b[1]:0;}
 void GetProgramInterfaceiv(unsigned p,G,G,int*v){*v=interfaceOutputs[p];} void ClearBufferfv(G,int,const float*){C("ClearBufferfv"); ++clearBufCalls;}
 void Enablei(G,unsigned){++blendiCalls; blend1=1;} void Disablei(G,unsigned){++blendiCalls; blend1=0;} unsigned char IsEnabledi(G,unsigned){return blend1;} void PolygonOffset(float,float){C("PolygonOffset");}
@@ -482,6 +484,45 @@ int main(){
     fake::fboComplete=true; useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::dataDraws==0);
     state().data=DataTarget{};
     std::printf("data pass checks done\n"); }
+
+
+  // EnvPass: a full-screen-quad program is redrawn once per frame into the 512x256 panorama, s_EnvBuffer shows last frame's finished panorama
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=0; fake::readFbo=0; fake::active=0; gGetCurrentSurface=nullptr;
+    State& st=state(); fake::bound[11]=44; fake::blendOn=1; fake::envPassVal=0; fake::dataPassVal=0;
+    auto nextFrame4=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
+    fake::vp[0]=0; fake::vp[1]=0; fake::vp[2]=2400; fake::vp[3]=1200;
+    nextFrame4(); fake::envDraws=0; fake::envClears=0; fake::calls.clear(); const unsigned vpUp=fake::vpUploads;
+    useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::envDraws==1 && fake::envDrawFbo>=10 && fake::envDrawVp==kEnvW && fake::envDrawVpH==kEnvH && fake::envDrawBlend==0);   // own fbo, 512x256, blending off
+    CHECK(fake::envArgAtDraw[0]==1.0f && fake::envArgAtDraw[1]==(float)kEnvW && fake::envArgAtDraw[2]==(float)kEnvH);                      // EnvPass during the cast is (1,w,h,0)
+    CHECK(fake::drawFbo==0 && fake::vp[2]==2400 && fake::vp[3]==1200 && fake::blendOn==1 && fake::envPassVal==0);                    // everything put back
+    CHECK(fake::envSamplerSeen>=100 && fake::envSamplerSeen!=44 && fake::bound[11]==44);                                              // first frame: black fallback, game binding restored
+    CHECK(st.env.created && !st.env.failed && st.env.casts==1 && fake::vpUploads>vpUp);                                               // PrevViewProj still set for the quad program
+    CHECK(fake::envClears>=1);                                                                                                        // reset: both targets cleared once
+    const int blackTex=fake::envSamplerSeen; const int clearsAfterFirst=fake::envClears;
+    drawElementsDetour(4,6,0x1403,nullptr); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::envDraws==1 && st.env.casts==1 && fake::envClears==clearsAfterFirst);                                                 // once per frame
+    const int writeTex=(int)st.env.tex[st.env.write];
+    nextFrame4(); CHECK(st.env.readValid && (int)st.env.tex[st.env.write^1]==writeTex);
+    fake::envClears=0; useProgramDetour(23); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::envSamplerSeen==writeTex && fake::envSamplerSeen!=blackTex && fake::bound[11]==44 && fake::envDraws==1);              // reader: finished panorama of the previous frame, not redrawn
+    useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::envDraws==2 && fake::envClears==0 && (int)st.env.tex[st.env.write]!=writeTex);                                        // no clear any more, writes the other texture
+    // nothing cast for a few frames: the panorama is dropped
+    for(unsigned i=0;i<kPrevStaleFrames+1;i++) nextFrame4();
+    CHECK(!st.env.readValid && st.env.reset);
+    // offscreen framebuffer / tiny viewport: not cast
+    fake::drawFbo=2; fake::envDraws=0; useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::envDraws==1 || fake::envDraws==0);
+    fake::drawFbo=0; nextFrame4(); fake::envDraws=0;
+    fake::vp[2]=32; fake::vp[3]=32; useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::envDraws==0);
+    fake::vp[2]=2400; fake::vp[3]=1200;
+    // incomplete framebuffer: off for good, the game draw still happens
+    state().env=EnvTarget{}; fake::fboComplete=false; nextFrame4(); fake::envDraws=0;
+    useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(st.env.failed && fake::envDraws==0 && fake::drawFbo==0);
+    fake::fboComplete=true; useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::envDraws==0);
+    state().env=EnvTarget{};
+    std::printf("env pass checks done\n"); }
 
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();

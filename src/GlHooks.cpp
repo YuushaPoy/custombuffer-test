@@ -67,6 +67,14 @@ constexpr GLenum GL_SCISSOR_BOX = 0x0C10, GL_DEPTH_RANGE = 0x0B70, GL_CULL_FACE 
 constexpr int kEglDraw = 0x3059;
 constexpr GLenum GL_COLOR_ATTACHMENT1 = 0x8CE1, GL_DRAW_BUFFER0 = 0x8825, GL_DRAW_BUFFER1 = 0x8826, GL_COLOR = 0x1800;
 constexpr GLenum GL_PROGRAM_OUTPUT = 0x92E4, GL_ACTIVE_RESOURCES = 0x92F5;
+constexpr GLenum GL_REPEAT = 0x2901, GL_STENCIL_TEST = 0x0B90;
+// ---- env map (v1.7.0) ----
+// A small equirectangular RGBA8 panorama (kEnvW x kEnvH) that remembers what the camera has seen. A program that declares the uniform "EnvPass"
+// (vec4) is redrawn ONCE per frame into it with EnvPass = (1, width, height, 0): its vertex shader must then output a full-screen quad, and its
+// fragment shader writes the new panorama texel (it reads the previous panorama through s_EnvBuffer and last frame's picture through
+// s_PrevScreenBuffer / PrevViewProj). Programs that declare the sampler "s_EnvBuffer" get the finished panorama of the PREVIOUS frame
+// (alpha 0 = never seen). Double buffered like the data target.
+constexpr int kEnvW = 512, kEnvH = 256;
 // ---- shadow maps ----
 // Three maps, the same split Iris/OptiFine use for transparent shadows:
 //   s_ShadowMap    depth of OPAQUE casters only                       (Iris: shadowtex1)
@@ -269,6 +277,8 @@ struct Units {
     GLint curVPLoc = -1;        // location of the program's own "u_viewProj"
     GLint dataPassLoc = -1;     // "DataPass" (vec4): the mod redraws the program into the data target with x = 1
     GLint dataSampler = -1;     // texture unit of s_PrevDataBuffer, -1 if the program has none
+    GLint envPassLoc = -1;      // "EnvPass" (vec4): the mod redraws the program once per frame into the env panorama with x = 1
+    GLint envSampler = -1;      // texture unit of s_EnvBuffer, -1 if the program has none
     GLint projLoc = -1, viewLoc = -1;   // u_proj / u_view: used (proj * view) when the program has no u_viewProj
     mutable int vpLogs = 0;             // diagnostics already written for PrevViewProj
     GLint extraSampler = -1;    // texture unit of s_ExtraBuffer (the extra render target), -1 if the program has none
@@ -302,6 +312,13 @@ struct DataTarget {             // own half resolution RGBA8 target the program 
     unsigned clearedFrame = 0xFFFFFFFFu;
     unsigned noWrite = 0;
     unsigned casts = 0, logs = 0;
+};
+struct EnvTarget {              // equirect panorama, double buffered
+    GLuint tex[2] = {0, 0}, fbo[2] = {0, 0};
+    int write = 0;
+    bool created = false, failed = false, readValid = false, reset = true;
+    unsigned castFrame = 0xFFFFFFFFu;
+    unsigned noWrite = 0, casts = 0, logs = 0;
 };
 struct Shadow {
     GLuint tex[2] = {0, 0};
@@ -356,6 +373,7 @@ struct State {
     CopySlot slot[kKinds][kSlots];
     ExtraTarget extra;
     DataTarget data;
+    EnvTarget env;
     GLuint black = 0;           // 1x1 transparent black texture: what s_PrevDataBuffer shows before any data exists
     int curSlot[kKinds] = {0, 0};          // slot the running capture writes to
     int lastCaptureSlot[kKinds] = {-1, -1};   // slot captured last this frame, per kind
@@ -745,6 +763,8 @@ struct Bind {
     GLint prevExtra = 0;
     int dataUnit = -1;
     GLint prevData = 0;
+    int envUnit = -1;
+    GLint prevEnv = 0;
 };
 
 GLint lookupUnit(GLuint program, Kind kind) {
@@ -810,6 +830,9 @@ const Units* unitsFor(State& st, GLuint program) {
         u.extraSampler = samplerUnit("s_ExtraBuffer");
         u.dataSampler = samplerUnit("s_PrevDataBuffer");
         u.dataPassLoc = real.GetUniformLocation(program, "DataPass");
+        u.envSampler = samplerUnit("s_EnvBuffer");
+        u.envPassLoc = real.GetUniformLocation(program, "EnvPass");
+        if (u.envPassLoc >= 0 || u.envSampler >= 0) logf("ENV program=%u EnvPass loc=%d s_EnvBuffer unit=%d", program, u.envPassLoc, u.envSampler);
         if (u.dataPassLoc >= 0) logf("DATA program=%u DataPass loc=%d s_PrevDataBuffer unit=%d", program, u.dataPassLoc, u.dataSampler);
         {
             GLint outputs = 0;
@@ -847,7 +870,7 @@ const Units* unitsFor(State& st, GLuint program) {
             if (u.viewLoc < 0) u.viewLoc = real.GetUniformLocation(program, "u_view[0]");
             logf("PrevViewProj program=%u no u_viewProj: u_proj loc=%d u_view loc=%d", program, u.projLoc, u.viewLoc);
         }
-        if (u.curVPLoc < 0 && !(u.projLoc >= 0 && u.viewLoc >= 0)) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
+        if (u.curVPLoc < 0 && !(u.projLoc >= 0 && u.viewLoc >= 0) && u.envPassLoc < 0) u.prevVPLoc = -1;   // cannot learn the camera matrix from this program: leave PrevViewProj alone
         u.cullLoc = real.GetUniformLocation(program, "ShadowCull");
         u.timeLoc = real.GetUniformLocation(program, "GameTimeOfDay");
         u.modelLoc = real.GetUniformLocation(program, "u_model");
@@ -958,7 +981,7 @@ Bind bindBuffers(State& st, GLint program) {
     if (program <= 0) return bind;
 
     const Units* units = unitsFor(st, static_cast<GLuint>(program));
-    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && units->dataSampler < 0 && units->dataPassLoc < 0 && !units->extraWrites) return bind;
+    if (units->unit[0] < 0 && units->unit[1] < 0 && units->shadowSampler < 0 && units->allSampler < 0 && units->colorSampler < 0 && units->prevSampler < 0 && units->prevDepthSampler < 0 && units->prevVPLoc < 0 && units->extraSampler < 0 && units->dataSampler < 0 && units->dataPassLoc < 0 && units->envSampler < 0 && units->envPassLoc < 0 && !units->extraWrites) return bind;
 
     if (units->extraWrites) setupExtra(st, bind);
 
@@ -1047,12 +1070,16 @@ Bind bindBuffers(State& st, GLint program) {
     const bool prevDepthOk = !dep.failed && dep.valid && dep.tex;
     bindExtra(units->prevDepthSampler, prevDepthOk ? dep.tex : 0, bind.prevDepthUnit, bind.prevPrevDepth);
     bindExtra(units->dataSampler, (st.data.readValid && !st.data.failed) ? st.data.tex[st.data.write ^ 1] : 0, bind.dataUnit, bind.prevData, true);
+    bindExtra(units->envSampler, (st.env.readValid && !st.env.failed) ? st.env.tex[st.env.write ^ 1] : 0, bind.envUnit, bind.prevEnv, true);
     if (!units->extraWrites) bindExtra(units->extraSampler, (!st.extra.failed && st.extra.own.valid) ? st.extra.own.tex : 0, bind.extraUnit, bind.prevExtra);
     if (units->prevVPLoc >= 0 && real.UniformMatrix4fv) {
         if (st.vpFrame != st.frame) {
             st.vpFrame = st.frame;
             if (units->curVPLoc >= 0) {
                 real.GetUniformfv(static_cast<GLuint>(program), units->curVPLoc, st.curVP);
+            } else if (units->projLoc < 0 || units->viewLoc < 0) {
+                // env pass program (full-screen quad): it only reads PrevViewProj, the camera matrix is learned from the world programs
+                st.vpFrame = 0xFFFFFFFFu;
             } else {
                 float P[16], V[16];
                 real.GetUniformfv(static_cast<GLuint>(program), units->projLoc, P);
@@ -1064,7 +1091,7 @@ Bind bindBuffers(State& st, GLint program) {
                         st.curVP[c * 4 + r] = sum;
                     }
             }
-            st.haveCurVP = true;
+            if (units->curVPLoc >= 0 || (units->projLoc >= 0 && units->viewLoc >= 0)) st.haveCurVP = true;
         }
         real.UniformMatrix4fv(units->prevVPLoc, 1, 0, st.havePrevVP ? st.prevVP : st.curVP);
         if (units->vpLogs < 3) {
@@ -1077,7 +1104,7 @@ Bind bindBuffers(State& st, GLint program) {
 }
 
 void unbindBuffers(const Bind& bind) {
-    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && bind.dataUnit < 0 && !bind.extraFbo) return;
+    if (bind.unit[kScreen] < 0 && bind.unit[kDepth] < 0 && bind.shadowUnit < 0 && bind.allUnit < 0 && bind.colorUnit < 0 && bind.prevScreenUnit < 0 && bind.prevDepthUnit < 0 && bind.extraUnit < 0 && bind.dataUnit < 0 && bind.envUnit < 0 && !bind.extraFbo) return;
     GLint current = bind.current;
     auto restoreUnit = [&](int unit, GLint previous) {
         if (unit < 0) return;
@@ -1087,6 +1114,7 @@ void unbindBuffers(const Bind& bind) {
         }
         real.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     };
+    restoreUnit(bind.envUnit, bind.prevEnv);
     restoreUnit(bind.dataUnit, bind.prevData);
     restoreUnit(bind.extraUnit, bind.prevExtra);
     restoreUnit(bind.prevDepthUnit, bind.prevPrevDepth);
@@ -1403,6 +1431,104 @@ void castData(const Bind& bind, Redraw&& redraw) {
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
 }
 
+bool ensureEnv(State& st) {
+    EnvTarget& et = st.env;
+    if (et.created) return true;
+    if (et.failed) return false;
+    Saved saved{};
+    save(saved);
+    while (real.GetError() != 0) {}
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; ++i) {
+        real.GenTextures(1, &et.tex[i]);
+        real.ActiveTexture(GL_TEXTURE0 + kScratchUnit);
+        real.BindTexture(GL_TEXTURE_2D, et.tex[i]);
+        real.TexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kEnvW, kEnvH);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        real.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        real.GenFramebuffers(1, &et.fbo[i]);
+        real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, et.fbo[i]);
+        real.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, et.tex[i], 0);
+        const GLenum buf = GL_COLOR_ATTACHMENT0;
+        real.DrawBuffers(1, &buf);
+        ok = real.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    restore(saved);
+    if (real.GetError() != 0) ok = false;
+    while (real.GetError() != 0) {}
+    if (!ok) {
+        et.failed = true;
+        logf("ENV panorama %dx%d could not be created, EnvPass is off", kEnvW, kEnvH);
+        return false;
+    }
+    et.created = true;
+    logf("ENV panorama created: %dx%d tex=%u,%u", kEnvW, kEnvH, et.tex[0], et.tex[1]);
+    return true;
+}
+
+// EnvPass: redraws the draw once per frame into the panorama (see the comment at kEnvW). All state touched here is put back.
+template <class Redraw>
+void castEnv(const Bind& bind, Redraw&& redraw) {
+    if (bind.program <= 0) return;
+    State& st = state();
+    const Units* units = unitsFor(st, static_cast<GLuint>(bind.program));
+    if (units->envPassLoc < 0) return;
+    EnvTarget& et = st.env;
+    if (et.failed || et.castFrame == st.frame || !real.ClearColor || !real.Clear) return;
+    GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};
+    real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    real.GetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[2] < 64 || viewport[3] < 64) return;
+    if (!ensureEnv(st)) return;
+    et.castFrame = st.frame;
+    ++et.casts;
+    if (et.logs < 4) {
+        ++et.logs;
+        logf("ENV frame=%u program=%d viewport=%d,%d %dx%d fbo=%d read=%d", st.frame, bind.program, viewport[0], viewport[1], viewport[2], viewport[3], drawFbo, et.readValid ? 1 : 0);
+    }
+
+    const GLboolean scissor = real.IsEnabled(GL_SCISSOR_TEST), discard = real.IsEnabled(GL_RASTERIZER_DISCARD), blend = real.IsEnabled(GL_BLEND);
+    const GLboolean depthTest = real.IsEnabled(GL_DEPTH_TEST), cull = real.IsEnabled(GL_CULL_FACE), stencil = real.IsEnabled(GL_STENCIL_TEST);
+    GLboolean colorMask[4] = {1, 1, 1, 1};
+    real.GetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+
+    if (scissor) real.Disable(GL_SCISSOR_TEST);
+    if (discard) real.Disable(GL_RASTERIZER_DISCARD);
+    if (blend) real.Disable(GL_BLEND);
+    if (depthTest) real.Disable(GL_DEPTH_TEST);
+    if (cull) real.Disable(GL_CULL_FACE);
+    if (stencil) real.Disable(GL_STENCIL_TEST);
+    real.ColorMask(1, 1, 1, 1);
+    if (et.reset) {
+        et.reset = false;
+        float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        real.GetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+        real.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < 2; ++i) {
+            real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, et.fbo[i]);
+            real.Clear(GL_COLOR_BUFFER_BIT);
+        }
+        real.ClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+    }
+    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, et.fbo[et.write]);
+    real.Viewport(0, 0, kEnvW, kEnvH);
+    real.Uniform4f(units->envPassLoc, 1.0f, static_cast<float>(kEnvW), static_cast<float>(kEnvH), 0.0f);
+    redraw();
+    real.Uniform4f(units->envPassLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+
+    real.ColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+    if (stencil) real.Enable(GL_STENCIL_TEST);
+    if (cull) real.Enable(GL_CULL_FACE);
+    if (depthTest) real.Enable(GL_DEPTH_TEST);
+    if (blend) real.Enable(GL_BLEND);
+    if (discard) real.Enable(GL_RASTERIZER_DISCARD);
+    if (scissor) real.Enable(GL_SCISSOR_TEST);
+    real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+}
+
 template <class Redraw>
 void castShadow(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (bind.program <= 0) return;
@@ -1714,6 +1840,7 @@ void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void* ind
     resolve(kDrawElements, real.DrawElements)(mode, count, type, indices);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     if (count > 0) castData(bind, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
+    if (count > 0) castEnv(bind, [&] { resolve(kDrawElements, real.DrawElements)(mode, count, type, indices); });
     unbindBuffers(bind);
 }
 void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
@@ -1721,6 +1848,7 @@ void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
     resolve(kDrawArrays, real.DrawArrays)(mode, first, count);
     if (count > 0) castShadow(bind, false, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     if (count > 0) castData(bind, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
+    if (count > 0) castEnv(bind, [&] { resolve(kDrawArrays, real.DrawArrays)(mode, first, count); });
     unbindBuffers(bind);
 }
 void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) {
@@ -1728,6 +1856,7 @@ void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const 
     resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
+    if (count > 0 && instances > 0) castEnv(bind, [&] { resolve(kDrawElementsInstanced, real.DrawElementsInstanced)(mode, count, type, indices, instances); });
     unbindBuffers(bind);
 }
 void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
@@ -1735,6 +1864,7 @@ void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei 
     resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances);
     if (count > 0 && instances > 0) castShadow(bind, true, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     if (count > 0 && instances > 0) castData(bind, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
+    if (count > 0 && instances > 0) castEnv(bind, [&] { resolve(kDrawArraysInstanced, real.DrawArraysInstanced)(mode, first, count, instances); });
     unbindBuffers(bind);
 }
 
@@ -1852,6 +1982,16 @@ void endFrame(State& st) {
             st.data.noWrite = 0;
         } else if (++st.data.noWrite >= kPrevStaleFrames) {
             st.data.readValid = false;   // nothing was redrawn for a while (another world, menus): do not show an old picture
+        }
+    }
+    if (st.env.created) {
+        if (st.env.castFrame == st.frame) {
+            st.env.write ^= 1;
+            st.env.readValid = true;
+            st.env.noWrite = 0;
+        } else if (++st.env.noWrite >= kPrevStaleFrames) {
+            st.env.readValid = false;   // not redrawn for a while (another dimension, menus): start the panorama from scratch
+            st.env.reset = true;
         }
     }
     st.worldPrev[1] = st.worldPrev[0];
