@@ -18,7 +18,7 @@ int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextT
 int bound[32];
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
-int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
+int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; std::vector<unsigned char> scanBuf; int readPixelsCalls=0, mapCalls=0, ptPassX=0, ptDraws=0, scanDraws=0; float lightU[4][4]; int ptVp[6][2]; int ptVpN=0;  int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
 int drawSeenUnit3=-1, drawSeenUnit7=-1; int errorOnce=0; float vpM[16]; float lastVP[16]; int vpUploads=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
@@ -48,6 +48,7 @@ int GetUniformLocation(unsigned p,const char*n){C("GetUniformLocation");
   if(p==15){ if(!strcmp(n,"PrevViewProj")) return 550; if(!strcmp(n,"u_viewProj")) return 551; if(!strcmp(n,"s_PrevSceneDepthBuffer")) return 552; return -1; }   // prev depth + PrevViewProj receiver
   if(p==18){ if(!strcmp(n,"PrevViewProj")) return 570; if(!strcmp(n,"u_proj")) return 571; if(!strcmp(n,"u_view")) return 572; return -1; }   // no u_viewProj: proj * view
   if(p==20){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // DataPass writer + prev data reader
+  if(p==22){ if(!strcmp(n,"DataPass")) return 580; if(!strcmp(n,"PointLight0")) return 600; if(!strcmp(n,"PointLight1")) return 601; if(!strcmp(n,"PointLight2")) return 602; if(!strcmp(n,"PointLight3")) return 603; if(!strcmp(n,"PointShadowPass")) return 604; if(!strcmp(n,"s_PointShadow")) return 605; if(!strcmp(n,"CameraPosition")) return 606; if(!strcmp(n,"u_proj")) return 611; if(!strcmp(n,"u_view")) return 612; if(!strcmp(n,"u_model")) return 533; return -1; }   // point light consumer
   if(p==21){ if(!strcmp(n,"s_PrevDataBuffer")) return 581; return -1; }   // reader only
   if(p==9){ if(!strcmp(n,"ShadowRes")) return 502; if(!strcmp(n,"s_ShadowMap")) return 501; if(!strcmp(n,"s_ShadowAll")) return 511; if(!strcmp(n,"s_ShadowColor")) return 512; return -1; }   // receiver
   int k=!strcmp(n,"s_ScreenBuffer")?0:(!strcmp(n,"s_SceneDepthBuffer")?1:-1); return (k>=0&&progUnit[p][k]>=0)?(int)(p*2+k):-1;}
@@ -55,16 +56,21 @@ float settingsX=0.0f, settingsY=0.0f;
 float modelM[16]; float timeOfDay=0.0f; float cullZ=1.0f;
 void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==533){ for(int i=0;i<16;i++) v[i]=modelM[i]; return; }
+  if(loc==606){ v[0]=100; v[1]=64; v[2]=200; v[3]=1; return; }
+  if(loc==611){ for(int i=0;i<16;i++) v[i]=0; v[0]=2; v[5]=3; v[10]=-1; v[11]=-1; v[14]=-0.2f; return; }
+  if(loc==612){ for(int i=0;i<16;i++) v[i]=0; v[0]=v[5]=v[10]=v[15]=1; return; }
   if(loc==571){ for(int i=0;i<16;i++) v[i]=0; v[0]=2; v[5]=3; v[10]=1; v[15]=1; return; }
   if(loc==572){ for(int i=0;i<16;i++) v[i]=0; v[0]=v[5]=v[10]=v[15]=1; v[12]=5; return; }
   if(loc==551){ for(int i=0;i<16;i++) v[i]=vpM[i]; return; }
   if(loc==531){ v[0]=64.0f; v[1]=400.0f; v[2]=cullZ; v[3]=0.0f; return; }
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
-void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==581){*v=9;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==581){*v=9;return;} if(loc==605){*v=11;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
+void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal==2) ++scanDraws; if(ptPassX>0){ ++ptDraws; if(ptVpN<6){ ptVp[ptVpN][0]=vp[0]; ptVp[ptVpN][1]=vp[1]; ++ptVpN; } } if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
 void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550||loc==570){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
-void Uniform4f(int loc,float x,float,float,float){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x;}
+void Uniform4f(int loc,float x,float y,float z,float w){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x; if(loc==604) ptPassX=(int)x; if(loc>=600&&loc<=603){ lightU[loc-600][0]=x; lightU[loc-600][1]=y; lightU[loc-600][2]=z; lightU[loc-600][3]=w; }}
+void GenBuffers(int n,unsigned*b){C("GenBuffers"); for(int i=0;i<n;i++) b[i]=77;} void BindBuffer(G,unsigned){C("BindBuffer");} void BufferData(G,long,const void*,G){C("BufferData");}
+void ReadPixels(int,int,int,int,G,G,void*){C("ReadPixels"); ++readPixelsCalls;} void* MapBufferRange(G,long,long,unsigned){C("MapBufferRange"); ++mapCalls; return scanBuf.data();} unsigned char UnmapBuffer(G){C("UnmapBuffer"); return 1;}
 void Viewport(int a,int b,int c,int d){C("Viewport"); vp[0]=a;vp[1]=b;vp[2]=c;vp[3]=d;}
 void Clear(unsigned){C("Clear"); if(drawFbo>=10&&drawFbo<1000&&dataPassVal==0) ++dataClears;} void ClearDepthf(float){C("ClearDepthf");} void DepthMask(unsigned char m){C("DepthMask"); depthMask=m;}
 void DepthFunc(G f){C("DepthFunc"); depthFunc=f;} void DrawBuffers(int n,const G*b){C("DrawBuffers"); drawBufCount=n; drawBuf[0]=b[0]; drawBuf[1]=n>1?b[1]:0;}
@@ -92,7 +98,7 @@ int main(){
   r.GetTexLevelParameteriv=fake::GetTexLevelParameteriv; r.GetRenderbufferParameteriv=fake::GetRenderbufferParameteriv; r.BindRenderbuffer=fake::BindRenderbuffer;
   r.GetFramebufferAttachmentParameteriv=fake::GetFramebufferAttachmentParameteriv; r.UseProgram=fake::UseProgram; r.LinkProgram=fake::LinkProgram; r.DeleteProgram=fake::DeleteProgram;
   r.DeleteFramebuffers=fake::DeleteFramebuffers; r.DeleteRenderbuffers=fake::DeleteRenderbuffers;
-  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.UniformMatrix4fv=fake::UniformMatrix4fv; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv; r.Scissor=fake::Scissor; r.DepthRangef=fake::DepthRangef;
+  r.GetBooleanv=fake::GetBooleanv; r.ColorMask=fake::ColorMask; r.ClearColor=fake::ClearColor; r.Uniform4f=fake::Uniform4f; r.UniformMatrix4fv=fake::UniformMatrix4fv; r.Viewport=fake::Viewport; r.Clear=fake::Clear; r.ClearDepthf=fake::ClearDepthf; r.DepthMask=fake::DepthMask; r.DepthFunc=fake::DepthFunc; r.DrawBuffers=fake::DrawBuffers; r.PolygonOffset=fake::PolygonOffset; r.GetFloatv=fake::GetFloatv; r.Scissor=fake::Scissor; r.DepthRangef=fake::DepthRangef; r.GenBuffers=fake::GenBuffers; r.BindBuffer=fake::BindBuffer; r.BufferData=fake::BufferData; r.ReadPixels=fake::ReadPixels; r.MapBufferRange=fake::MapBufferRange; r.UnmapBuffer=fake::UnmapBuffer;
   gGetCurrentContext=[]()->void*{return fakeCtx;}; gActive=true;
   fake::drawFbo=2; fake::readFbo=2; fake::active=0;
   for(int i=0;i<32;i++)fake::bound[i]=0;
@@ -440,6 +446,41 @@ int main(){
     fake::fboComplete=true; useProgramDetour(20); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::dataDraws==0);
     state().data=DataTarget{};
     std::printf("data pass checks done\n"); }
+
+  // point lights: scan -> PBO -> detected light -> uniforms and per face shadow replays
+  { state().tr=Track{}; fake::fboComplete=true; fake::drawFbo=0; fake::readFbo=0; fake::active=0; gGetCurrentSurface=nullptr;
+    State& st=state(); fake::bound[11]=44; fake::dataPassVal=0; fake::ptPassX=0;
+    fake::vp[0]=0; fake::vp[1]=0; fake::vp[2]=2400; fake::vp[3]=1200;
+    auto nextFrame4=[&]{ gFrame.fetch_add(1); syncFrame(state()); };
+    for(int i=0;i<kScanInterval*2 && (state().frame%kScanInterval)!=0;i++) nextFrame4();
+    fake::scanBuf.assign(600*300*4,0);
+    for(int y=150;y<154;y++) for(int x=300;x<304;x++){ unsigned char* q=&fake::scanBuf[((size_t)y*600+x)*4]; q[0]=0x0A; q[1]=0; q[2]=0; q[3]=255; }
+    fake::readPixelsCalls=0; fake::scanDraws=0; fake::mapCalls=0;
+    useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::scanDraws==1 && st.pl.scanDrawn && st.pl.scanW==600 && st.pl.scanH==300);                       // quarter resolution scan, once per interval
+    drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::scanDraws==2);                                          // same frame: every draw of the program is redrawn
+    nextFrame4(); CHECK(fake::readPixelsCalls==1 && st.pl.pending);
+    nextFrame4(); CHECK(fake::mapCalls==0);
+    nextFrame4(); CHECK(fake::mapCalls==1 && !st.pl.pending);                                                   // processed two frames after the scan
+    CHECK(st.pl.l[0].used && std::fabs(st.pl.l[0].abs[0]-100.025f)<0.05f && std::fabs(st.pl.l[0].abs[1]-64.033f)<0.05f && std::fabs(st.pl.l[0].abs[2]-190.0f)<0.05f);
+    // uniforms: position relative to the camera + radius, unused lights zero
+    fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(std::fabs(fake::lightU[0][0]-0.025f)<0.05f && std::fabs(fake::lightU[0][2]+10.0f)<0.05f && fake::lightU[0][3]==kLightRadius && fake::lightU[1][3]==0.0f);
+    CHECK(fake::bound[11]==44);                                                                                  // game's texture unit restored
+    // shadow faces: chunk centred on the light is drawn into all 6 faces, far chunk into none
+    for(int i=0;i<16;i++) fake::modelM[i]=0; fake::modelM[0]=fake::modelM[5]=fake::modelM[10]=fake::modelM[15]=1; fake::modelM[12]=-8; fake::modelM[13]=-8; fake::modelM[14]=-18;
+    nextFrame4(); fake::ptDraws=0; fake::ptVpN=0; fake::ptPassX=0;
+    useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::ptDraws==6 && fake::ptPassX==0 && fake::drawFbo==0 && fake::vp[2]==2400 && st.pl.created && !st.pl.failed);
+    CHECK(fake::ptVp[0][0]==0 && fake::ptVp[1][0]==kPointRes && fake::ptVp[2][0]==2*kPointRes && fake::ptVp[3][1]==kPointRes);   // 3 x 2 tiles per light
+    fake::ptDraws=0; fake::modelM[12]=500; fake::modelM[13]=0; fake::modelM[14]=500; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(fake::ptDraws==0);
+    // lights expire when they were not seen for a while
+    for(unsigned i=0;i<kLightKeep+2;i++) nextFrame4();
+    fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(st.pl.count==0 && fake::lightU[0][3]==0.0f);
+    state().pl=PointLights{};
+    std::printf("point light checks done\n"); }
 
   // frame counter is global: a swap on another thread must advance this thread's frame
   { const unsigned before=state().frame; std::thread t([]{ gFrame.fetch_add(1); gFrame.fetch_add(1); }); t.join();
