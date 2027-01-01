@@ -485,8 +485,20 @@ int main(){
     for(unsigned i=0;i<kPrevStaleFrames+1;i++) nextFrame4();
     CHECK(!st.pl.readValid);                                                                                      // the atlas is dropped while it is not written
     fake::timeOfDay=0.5f;
-    // lights expire when they were not seen for a while
-    for(unsigned i=0;i<kLightKeep+2;i++) nextFrame4();
+    // lights are remembered while they are off screen or simply not scanned
+    for(unsigned i=0;i<3000;i++) nextFrame4();
+    fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
+    CHECK(st.pl.count==1 && fake::lightU[0][3]==kLightRadius);
+    // a scan that covers the light's place without finding it three times in a row removes it
+    auto scanOnce=[&](bool withLight){
+      for(int i=0;i<kScanInterval*2 && (state().frame%kScanInterval)!=0;i++) nextFrame4();
+      fake::scanBuf.assign(600*300*4,0);
+      if(withLight) for(int y=150;y<154;y++) for(int x=300;x<304;x++){ unsigned char* q=&fake::scanBuf[((size_t)y*600+x)*4]; q[0]=0x0A; q[3]=255; }
+      useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); nextFrame4(); nextFrame4(); nextFrame4(); };
+    fake::timeOfDay=0.5f;
+    scanOnce(false); scanOnce(false); CHECK(st.pl.l[0].used);                                                     // two misses: still there
+    scanOnce(true); scanOnce(false); scanOnce(false); CHECK(st.pl.l[0].used);                                     // a hit resets the counter
+    scanOnce(false); CHECK(!st.pl.l[0].used);                                                                      // third miss in a row
     fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(st.pl.count==0 && fake::lightU[0][3]==0.0f);
     state().pl=PointLights{}; fake::timeOfDay=0.0f;

@@ -336,12 +336,12 @@ struct Track {
     Track() { std::fill(std::begin(bound2d), std::end(bound2d), -1); }
 };
 constexpr int kMaxLights = 4, kPtLights = 2;
-constexpr unsigned kScanInterval = 6, kLightKeep = 150;
+constexpr unsigned kScanInterval = 6, kLightKeep = 216000;   // lights are remembered until a scan contradicts them
 constexpr float kLightRadius = 14.0f;
 constexpr float kPtDayCos = 0.15f;   // point light shadows only while cos(2*pi*GameTimeOfDay) is below this (sun low or gone)
 constexpr int kPointRes = 192;
 struct PointLights {
-    struct L { float abs[3] = {0.0f, 0.0f, 0.0f}; unsigned seen = 0; bool used = false; };
+    struct L { float abs[3] = {0.0f, 0.0f, 0.0f}; unsigned seen = 0; bool used = false; unsigned char miss = 0; };
     L l[kMaxLights];
     bool wanted = false;
     float camAbs[3] = {0.0f, 0.0f, 0.0f};
@@ -1435,8 +1435,20 @@ int plDetect(const unsigned char* px, int w, int h, const float* P, const float*
     return n;
 }
 
-void plMerge(State& st, const PlDet* det, int n, const float cam[3]) {
+// is the light (relative to the camera) inside the scanned picture, so that a scan which did not see it means it is gone
+bool plVisible(const float* P, const float* V, const float* rel) {
+    const float vx = V[0] * rel[0] + V[4] * rel[1] + V[8] * rel[2] + V[12];
+    const float vy = V[1] * rel[0] + V[5] * rel[1] + V[9] * rel[2] + V[13];
+    const float vz = V[2] * rel[0] + V[6] * rel[1] + V[10] * rel[2] + V[14];
+    const float cw = P[11] * vz;
+    if (cw < 0.5f || cw > 40.0f) return false;
+    const float cx = (P[0] * vx + P[8] * vz + P[12]) / cw, cy = (P[5] * vy + P[9] * vz + P[13]) / cw;
+    return std::fabs(cx) < 0.8f && std::fabs(cy) < 0.8f;
+}
+
+void plMerge(State& st, const PlDet* det, int n, const float cam[3], const float* P, const float* V) {
     PointLights& pl = st.pl;
+    bool hit[kMaxLights] = {};
     for (int i = 0; i < n; ++i) {
         const float a[3] = {det[i].rel[0] + cam[0], det[i].rel[1] + cam[1], det[i].rel[2] + cam[2]};
         int slot = -1;
@@ -1454,9 +1466,21 @@ void plMerge(State& st, const PlDet* det, int n, const float cam[3]) {
             pl.l[slot].used = true;
             for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] = a[k];
         } else {
-            for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] += (a[k] - pl.l[slot].abs[k]) * 0.5f;
+            // the centre of the visible pixels moves with the view: only follow real moves, so the light does not wobble
+            const float dx = pl.l[slot].abs[0] - a[0], dy = pl.l[slot].abs[1] - a[1], dz = pl.l[slot].abs[2] - a[2];
+            if (dx * dx + dy * dy + dz * dz > 0.5f) {
+                for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] += (a[k] - pl.l[slot].abs[k]) * 0.5f;
+            }
         }
         pl.l[slot].seen = st.frame;
+        pl.l[slot].miss = 0;
+        hit[slot] = true;
+    }
+    // a light that should be on screen but was not found three scans in a row is gone (torch broken)
+    for (int j = 0; j < kMaxLights; ++j) {
+        if (!pl.l[j].used || hit[j]) continue;
+        const float r[3] = {pl.l[j].abs[0] - cam[0], pl.l[j].abs[1] - cam[1], pl.l[j].abs[2] - cam[2]};
+        if (plVisible(P, V, r) && ++pl.l[j].miss >= 3) pl.l[j].used = false;
     }
     pl.orderFrame = 0xFFFFFFFFu;
 }
@@ -1480,6 +1504,7 @@ bool plRefreshView(State& st, const Units* units, GLuint program) {
         float r[3];
         float d = 0.0f;
         for (int k = 0; k < 3; ++k) { r[k] = pl.l[i].abs[k] - pl.camAbs[k]; d += r[k] * r[k]; }
+        if (d > 64.0f * 64.0f) continue;   // remembered, but too far away to matter now
         int at = pl.count;
         while (at > 0 && dist[at - 1] > d) { dist[at] = dist[at - 1]; pl.order[at] = pl.order[at - 1]; for (int k = 0; k < 3; ++k) pl.rel[at][k] = pl.rel[at - 1][k]; --at; }
         dist[at] = d;
@@ -1559,7 +1584,7 @@ void plProcess(State& st) {
     if (ptr && pl.pendMat) {
         PlDet det[kMaxLights];
         const int n = plDetect(static_cast<const unsigned char*>(ptr), pl.pendW, pl.pendH, pl.pendP, pl.pendV, det, kMaxLights);
-        plMerge(st, det, n, pl.pendCam);
+        plMerge(st, det, n, pl.pendCam, pl.pendP, pl.pendV);
         ++pl.detections;
         if (pl.logs < 40 && (n > 0 || pl.detections % 40 == 1)) {
             ++pl.logs;
