@@ -471,6 +471,8 @@ int main(){
     fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(std::fabs(fake::lightU[0][0]-0.5f)<0.01f && std::fabs(fake::lightU[0][2]+9.5f)<0.01f && fake::lightU[0][3]==kLightRadius && fake::lightU[1][3]==0.0f);
     CHECK(fake::bound[11]==44);                                                                                  // game's texture unit restored
+    // the game re-uploads the declared default (zero) between draws of the same frame: the next draw puts the light back
+    fake::lightU[0][3]=0.0f; drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::lightU[0][3]==kLightRadius);
     // shadow faces: chunk centred on the light is drawn into all 6 faces, far chunk into none
     for(int i=0;i<16;i++) fake::modelM[i]=0; fake::modelM[0]=fake::modelM[5]=fake::modelM[10]=fake::modelM[15]=1; fake::modelM[12]=-8; fake::modelM[13]=-8; fake::modelM[14]=-18;
     nextFrame4(); fake::ptDraws=0; fake::ptVpN=0; fake::ptPassX=0;

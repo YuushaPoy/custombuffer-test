@@ -1511,8 +1511,8 @@ bool plRefreshView(State& st, const Units* units, GLuint program) {
 }
 
 void plUniforms(State& st, GLuint program, const Units* units) {
-    if (units->lightLoc[0] < 0 || units->lightFrame == st.frame) return;
-    units->lightFrame = st.frame;
+    if (units->lightLoc[0] < 0) return;
+    // set on EVERY draw: the game uploads the declared default (zero) again whenever it likes, and one upload per frame would leave the light off for the draws after that
     plRefreshView(st, units, program);
     const PointLights& pl = st.pl;
     for (int i = 0; i < kMaxLights; ++i) {
