@@ -1464,13 +1464,8 @@ void plMerge(State& st, const PlDet* det, int n, const float cam[3], const float
                 if (pl.l[j].seen < oldest) { oldest = pl.l[j].seen; slot = j; }
             }
             pl.l[slot].used = true;
-            for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] = a[k];
-        } else {
-            // the centre of the visible pixels moves with the view: only follow real moves, so the light does not wobble
-            const float dx = pl.l[slot].abs[0] - a[0], dy = pl.l[slot].abs[1] - a[1], dz = pl.l[slot].abs[2] - a[2];
-            if (dx * dx + dy * dy + dz * dz > 0.5f) {
-                for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] += (a[k] - pl.l[slot].abs[k]) * 0.5f;
-            }
+            // lights sit in the middle of a block and never move afterwards: the centre of the visible pixels changes with the view
+            for (int k = 0; k < 3; ++k) pl.l[slot].abs[k] = std::floor(a[k] + 0.001f) + 0.5f;
         }
         pl.l[slot].seen = st.frame;
         pl.l[slot].miss = 0;

@@ -462,10 +462,14 @@ int main(){
     nextFrame4(); CHECK(fake::readPixelsCalls==1 && st.pl.pending);
     nextFrame4(); CHECK(fake::mapCalls==0);
     nextFrame4(); CHECK(fake::mapCalls==1 && !st.pl.pending);                                                   // processed two frames after the scan
-    CHECK(st.pl.l[0].used && std::fabs(st.pl.l[0].abs[0]-100.025f)<0.05f && std::fabs(st.pl.l[0].abs[1]-64.033f)<0.05f && std::fabs(st.pl.l[0].abs[2]-190.0f)<0.05f);
+    CHECK(st.pl.l[0].used && std::fabs(st.pl.l[0].abs[0]-100.5f)<0.01f && std::fabs(st.pl.l[0].abs[1]-64.5f)<0.01f && std::fabs(st.pl.l[0].abs[2]-190.5f)<0.01f);
+    // a second detection of the same light from a slightly different view does not move it
+    { const float before=st.pl.l[0].abs[0]; fake::scanBuf.assign(600*300*4,0); for(int y=150;y<154;y++) for(int x2=304;x2<308;x2++){ unsigned char* q=&fake::scanBuf[((size_t)y*600+x2)*4]; q[0]=0x0A; q[3]=255; }
+      for(int i=0;i<kScanInterval*2 && (state().frame%kScanInterval)!=0;i++) nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); nextFrame4(); nextFrame4(); nextFrame4();
+      CHECK(st.pl.l[0].abs[0]==before && st.pl.l[1].used==false); }
     // uniforms: position relative to the camera + radius, unused lights zero
     fake::calls.clear(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
-    CHECK(std::fabs(fake::lightU[0][0]-0.025f)<0.05f && std::fabs(fake::lightU[0][2]+10.0f)<0.05f && fake::lightU[0][3]==kLightRadius && fake::lightU[1][3]==0.0f);
+    CHECK(std::fabs(fake::lightU[0][0]-0.5f)<0.01f && std::fabs(fake::lightU[0][2]+9.5f)<0.01f && fake::lightU[0][3]==kLightRadius && fake::lightU[1][3]==0.0f);
     CHECK(fake::bound[11]==44);                                                                                  // game's texture unit restored
     // shadow faces: chunk centred on the light is drawn into all 6 faces, far chunk into none
     for(int i=0;i<16;i++) fake::modelM[i]=0; fake::modelM[0]=fake::modelM[5]=fake::modelM[10]=fake::modelM[15]=1; fake::modelM[12]=-8; fake::modelM[13]=-8; fake::modelM[14]=-18;
