@@ -18,16 +18,16 @@ int curProgram=0, active=0, drawFbo=0, readFbo=0, rb=0, readBuffer=0x8CE0, nextT
 int bound[32];
 unsigned lastDepthFormat=0; int blendOn=1, colorMaskOn=1, colorClears=0; std::vector<int> castFbos; int shadowPassVal=0; int shadowDraws=0, shadowDrawFbo=-1, shadowDrawVp=0, shadowTexAtDraw=-1; int depthFunc=0x0203, depthMask=0, scissorOn=1, depthTest=1, polyOff=0; int vp[4]={0,0,2400,1200}; int scBox[4]={0,0,2400,1200}; float depthRange[2]={0.0f,1.0f}; std::vector<std::array<int,4>> cascadeScissors; std::vector<std::array<int,4>> cascadeViewports; int scissorAtDraw=-1;
 
-int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; std::vector<unsigned char> scanBuf; int readPixelsCalls=0, mapCalls=0, ptPassX=0, ptDraws=0, scanDraws=0; float lightU[4][4]; int ptVp[6][2]; int ptVpN=0;  int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
+int sceneTexSamples=0; bool fboComplete=true; int progUnit[24][2]; std::vector<unsigned char> scanBuf; int readPixelsCalls=0, mapCalls=0, ptPassX=0, ptDraws=0, scanDraws=0; float lightU[4][4]; int cullOn=1, cullAtPtDraw=-1; int ptVp[6][2]; int ptVpN=0;  int att1Tex=0, drawBufCount=0; G drawBuf[2]={0x8CE0,0}; int blend1=1, blendiCalls=0, clearBufCalls=0, interfaceOutputs[24]={}; bool mrtMarker[24]={}; int dataPassVal=0, dataDraws=0, dataDrawFbo=-1, dataDrawVp=0, dataDrawBlend=-1, dataClears=0, dataSamplerSeen=-1; // [prog][kind]
 int drawSeenUnit3=-1, drawSeenUnit7=-1; int errorOnce=0; float vpM[16]; float lastVP[16]; int vpUploads=0;
 #define C(n) ++calls[n]
 void GetIntegerv(G p, int* v){ C("GetIntegerv");
   switch(p){case 0x8B8D:*v=curProgram;break;case 0x84E0:*v=0x84C0+active;break;case 0x8069:*v=bound[active];break;
   case 0x8CA6:*v=drawFbo;break;case 0x8CAA:*v=readFbo;break;case 0x8CA7:*v=rb;break;case 0x0BA2:for(int i=0;i<4;i++)v[i]=vp[i];break;
   case 0x0C10:for(int i=0;i<4;i++)v[i]=scBox[i];break;case 0x0C02:*v=readBuffer;break;case 0x0B74:*v=depthFunc;break;case 0x0B72:*v=depthMask;break;case 0x80A9:*v=0;break;case 0x8825:*v=drawBuf[0]?drawBuf[0]:0x8CE0;break;case 0x8826:*v=drawBuf[1];break;default:*v=0;} }
-unsigned char IsEnabled(G c){C("IsEnabled"); return c==0x0C11?scissorOn:(c==0x0B71?depthTest:(c==0x8037?polyOff:(c==0x0BE2?blendOn:0)));}
-void Enable(G c){C("Enable"); if(c==0x0C11)scissorOn=1; if(c==0x0B71)depthTest=1; if(c==0x8037)polyOff=1; if(c==0x0BE2)blendOn=1;}
-void Disable(G c){C("Disable"); if(c==0x0C11)scissorOn=0; if(c==0x0B71)depthTest=0; if(c==0x8037)polyOff=0; if(c==0x0BE2)blendOn=0;}
+unsigned char IsEnabled(G c){C("IsEnabled"); return c==0x0C11?scissorOn:(c==0x0B71?depthTest:(c==0x8037?polyOff:(c==0x0BE2?blendOn:(c==0x0B44?cullOn:0))));}
+void Enable(G c){C("Enable"); if(c==0x0C11)scissorOn=1; if(c==0x0B71)depthTest=1; if(c==0x8037)polyOff=1; if(c==0x0BE2)blendOn=1; if(c==0x0B44)cullOn=1;}
+void Disable(G c){C("Disable"); if(c==0x0C11)scissorOn=0; if(c==0x0B71)depthTest=0; if(c==0x8037)polyOff=0; if(c==0x0BE2)blendOn=0; if(c==0x0B44)cullOn=0;}
 G GetError(){return 0;}
 void ActiveTexture(G t){C("ActiveTexture");active=t-0x84C0;} void BindTexture(G,unsigned t){C("BindTexture");bound[active]=t;}
 void GetTexLevelParameteriv(G,int,G p,int*v){C("GetTexLevelParameteriv"); *v = p==0x1000?2400:(p==0x1001?1200:0x8058);}
@@ -66,7 +66,7 @@ void GetUniformfv(unsigned,int loc,float*v){C("GetUniformfv");
   if(loc==532){ v[0]=timeOfDay; v[1]=v[2]=v[3]=0.0f; return; }
   v[0]=(loc==502)?settingsX:0.0f; v[1]=(loc==502)?settingsY:0.0f; v[2]=v[3]=0.0f;}   // ShadowRes: x = size, y = depth bits
 void GetUniformiv(unsigned p,int loc,int*v){C("GetUniformiv"); if(loc==552){*v=7;return;} if(loc==581){*v=9;return;} if(loc==605){*v=11;return;} if(loc==501){*v=4;return;} if(loc==511){*v=5;return;} if(loc==512){*v=6;return;} *v=progUnit[p][loc-(int)(p*2)];}
-void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal==2) ++scanDraws; if(ptPassX>0){ ++ptDraws; if(ptVpN<6){ ptVp[ptVpN][0]=vp[0]; ptVp[ptVpN][1]=vp[1]; ++ptVpN; } } if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
+void DrawElements(G,int,G,const void*){C("DrawElements"); if(dataPassVal==2) ++scanDraws; if(ptPassX>0){ ++ptDraws; cullAtPtDraw=cullOn; if(ptVpN<6){ ptVp[ptVpN][0]=vp[0]; ptVp[ptVpN][1]=vp[1]; ++ptVpN; } } if(dataPassVal){ ++dataDraws; dataDrawFbo=drawFbo; dataDrawVp=vp[2]; dataDrawBlend=blendOn; } dataSamplerSeen=bound[9]; drawSeenUnit3=bound[3]; drawSeenUnit7=bound[7]; if(shadowPassVal){++shadowDraws; scissorAtDraw=scissorOn; cascadeScissors.push_back({scBox[0],scBox[1],scBox[2],scBox[3]}); cascadeViewports.push_back({vp[0],vp[1],vp[2],vp[3]}); castFbos.push_back(drawFbo); shadowDrawFbo=drawFbo; shadowDrawVp=vp[2]; shadowTexAtDraw=bound[4];}}
 void UniformMatrix4fv(int loc,int,unsigned char,const float*m){C("UniformMatrix4fv"); if(loc==550||loc==570){ for(int i=0;i<16;i++) lastVP[i]=m[i]; ++vpUploads; }}
 void Uniform4f(int loc,float x,float y,float z,float w){C("Uniform4f"); if(loc==500||loc==510||loc==530||loc==540) shadowPassVal=(int)x; if(loc==580) dataPassVal=(int)x; if(loc==604) ptPassX=(int)x; if(loc>=600&&loc<=603){ lightU[loc-600][0]=x; lightU[loc-600][1]=y; lightU[loc-600][2]=z; lightU[loc-600][3]=w; }}
 void GenBuffers(int n,unsigned*b){C("GenBuffers"); for(int i=0;i<n;i++) b[i]=77;} void BindBuffer(G,unsigned){C("BindBuffer");} void BufferData(G,long,const void*,G){C("BufferData");}
@@ -478,6 +478,7 @@ int main(){
     nextFrame4(); fake::ptDraws=0; fake::ptVpN=0; fake::ptPassX=0;
     useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::ptDraws==6 && fake::ptPassX==0 && fake::drawFbo==0 && fake::vp[2]==2400 && st.pl.created && !st.pl.failed);
+    CHECK(fake::cullAtPtDraw==0 && fake::cullOn==1);                                                            // no face culling in the light's passes, the game's state is back afterwards
     CHECK(fake::ptVp[0][0]==0 && fake::ptVp[1][0]==kPointRes && fake::ptVp[2][0]==2*kPointRes && fake::ptVp[3][1]==kPointRes);   // 3 x 2 tiles per light
     fake::ptDraws=0; fake::modelM[12]=500; fake::modelM[13]=0; fake::modelM[14]=500; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr);
     CHECK(fake::ptDraws==0);

@@ -1711,6 +1711,8 @@ void castPoint(const Bind& bind, bool instanced, Redraw&& redraw) {
     const GLboolean depthTest = real.IsEnabled(GL_DEPTH_TEST), polyOffset = real.IsEnabled(GL_POLYGON_OFFSET_FILL);
     GLint scissorBox[4] = {0, 0, 0, 0};
     if (scissor && real.Scissor) real.GetIntegerv(GL_SCISSOR_BOX, scissorBox);
+    const GLboolean culling = real.IsEnabled(GL_CULL_FACE);
+    if (culling) real.Disable(GL_CULL_FACE);   // the cube faces are seen from the light, the game's winding / culling must not decide what lands in the map
     if (discard) real.Disable(GL_RASTERIZER_DISCARD);
     if (!depthTest) real.Enable(GL_DEPTH_TEST);
     if (static_cast<GLenum>(depthFunc) != GL_LESS) real.DepthFunc(GL_LESS);
@@ -1747,6 +1749,7 @@ void castPoint(const Bind& bind, bool instanced, Redraw&& redraw) {
     if (!depthMask) real.DepthMask(0);
     if (static_cast<GLenum>(depthFunc) != GL_LESS) real.DepthFunc(static_cast<GLenum>(depthFunc));
     if (!depthTest) real.Disable(GL_DEPTH_TEST);
+    if (culling) real.Enable(GL_CULL_FACE);
     if (discard) real.Enable(GL_RASTERIZER_DISCARD);
     real.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     real.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
