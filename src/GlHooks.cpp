@@ -370,7 +370,7 @@ struct PointLights {
     bool created = false, failed = false, readValid = false;
     unsigned clearedFrame = 0xFFFFFFFFu, noWrite = 0;
     unsigned logs = 0, casts = 0, culled = 0, detections = 0;
-    unsigned dayFrame = 0xFFFFFFFFu;
+    unsigned dayFrame = 0xFFFFFFFFu, gateLogs = 0;
     bool day = false;
 };
 struct State {
@@ -1676,12 +1676,22 @@ void castPoint(const Bind& bind, bool instanced, Redraw&& redraw) {
         if (pl.dayFrame != st.frame) {
             float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             real.GetUniformfv(static_cast<GLuint>(bind.program), units->timeLoc, t);
-            pl.dayFrame = st.frame;
-            pl.day = std::cos(6.28318530718f * (t[0] - std::floor(t[0]))) > kPtDayCos;
+            // all zero = the game has not uploaded the time to this program (declared default): unknown, so do not gate on it
+            if (t[0] != 0.0f || t[1] != 0.0f || t[2] != 0.0f || t[3] != 0.0f) {
+                pl.dayFrame = st.frame;
+                pl.day = std::cos(6.28318530718f * (t[0] - std::floor(t[0]))) > kPtDayCos;
+            }
+            if (pl.gateLogs < 16 && (st.frame % 120 == 0 || pl.gateLogs < 4)) {
+                ++pl.gateLogs;
+                logf("POINT gate frame=%u program=%d time=(%.4f,%.4f,%.4f,%.4f) day=%d known=%d lights=%d", st.frame, bind.program, t[0], t[1], t[2], t[3], pl.day ? 1 : 0, pl.dayFrame == st.frame ? 1 : 0, pl.count);
+            }
         }
-        if (pl.day) return;
+        if (pl.dayFrame == st.frame && pl.day) return;
     }
-    if (!plRefreshView(st, units, static_cast<GLuint>(bind.program))) return;
+    if (!plRefreshView(st, units, static_cast<GLuint>(bind.program))) {
+        if (pl.gateLogs < 16 && st.frame % 120 == 0 && pl.orderFrame == st.frame) { ++pl.gateLogs; logf("POINT gate frame=%u: no light known (count=%d)", st.frame, pl.count); }
+        return;
+    }
     if (!ensurePoint(st)) return;
     GLint drawFbo = 0, viewport[4] = {0, 0, 0, 0};
     real.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);

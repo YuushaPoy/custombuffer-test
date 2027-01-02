@@ -1,5 +1,5 @@
 set_project("CustomBuffers")
-set_version("1.6.5")
+set_version("1.6.6")
 set_languages("c++20")
 set_allowedplats("android")
 set_allowedarchs("arm64-v8a")

@@ -484,11 +484,12 @@ int main(){
     CHECK(fake::ptDraws==0);
     // day / night: no point light shadows while the sun is up, they are back at dusk
     fake::modelM[12]=-8; fake::modelM[13]=-8; fake::modelM[14]=-18;
-    fake::timeOfDay=0.0f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);   // noon
+    fake::timeOfDay=0.01f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);   // noon
     fake::timeOfDay=0.2f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);   // sun still high
     fake::timeOfDay=0.24f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==6);  // sun at the horizon
     fake::timeOfDay=0.5f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==6);   // midnight
-    fake::timeOfDay=0.0f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);
+    fake::timeOfDay=0.01f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==0);
+    fake::timeOfDay=0.0f; fake::ptDraws=0; nextFrame4(); useProgramDetour(22); drawElementsDetour(4,6,0x1403,nullptr); CHECK(fake::ptDraws==6);   // time uniform never uploaded (all zero): unknown, not gated
     for(unsigned i=0;i<kPrevStaleFrames+1;i++) nextFrame4();
     CHECK(!st.pl.readValid);                                                                                      // the atlas is dropped while it is not written
     fake::timeOfDay=0.5f;
